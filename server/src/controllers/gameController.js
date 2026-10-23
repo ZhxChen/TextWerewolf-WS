@@ -1,7 +1,7 @@
-import { Game, Room, Player, Action, Vision, Record, ChatMessage } from '../models/index.js'
+import { Game, Room, Player, Action, Vision, Record, ChatMessage, User } from '../models/index.js'
 import { Result } from '../utils/response.js'
-import { isEmpty, isOb, getGameWinner } from '../utils/helper.js'
-import { io, timers, cache } from '../state.js'
+import { isEmpty, isOb } from '../utils/helper.js'
+import { io, cache } from '../state.js'
 import * as gameService from '../services/gameService.js'
 import * as stageService from '../services/stageService.js'
 import * as recordService from '../services/recordService.js'
@@ -9,7 +9,11 @@ import * as actionService from '../services/actionService.js'
 import * as playerService from '../services/playerService.js'
 import * as tagService from '../services/tagService.js'
 import * as roomService from '../services/roomService.js'
-import { GAME_STATUS, GAME_STAGE, GAME_ROLE, PLAYER_STATUS, SKILL_ACTION_KEY, SKILL_STATUS, ROOM_STATUS, GAME_OUT_REASON, GAME_TICKET_FLAT, GAME_WITCH_SAVE_SELF, MODE, ALLOWED_GAME_MODES } from '../config/constants.js'
+import { GAME_STATUS, GAME_STAGE, GAME_ROLE, PLAYER_STATUS, SKILL_ACTION_KEY, SKILL_STATUS, ROOM_STATUS, GAME_OUT_REASON, GAME_WITCH_SAVE_SELF, GAME_WIN_CONDITION, MODE, ALLOWED_GAME_MODES, ROOM_ERROR_CODE, ROOM_EVENT_ACTION } from '../config/constants.js'
+import { ensureRoomUsable, getRoomExpiresAt, isRoomExpired } from '../services/roomLifecycleService.js'
+import { withRoomMutation } from '../services/roomLock.js'
+import * as roomEventService from '../services/roomEventService.js'
+import { stopGameTimer } from '../services/timerService.js'
 
 function buildGameConfig(room, extra = {}) {
   const nightTime = Math.min(30, Math.max(10, Number(room.nightActionTime) || 15))
@@ -17,6 +21,14 @@ function buildGameConfig(room, extra = {}) {
   const voteTime = Math.min(30, Math.max(5, Number(room.voteActionTime) || 30))
   return {
     ...extra,
+    // Explicit override (restart: copy the previous game) wins; otherwise room
+    // settings are the source of truth at game start.
+    singleSpeech: typeof extra.singleSpeech === 'boolean' ? extra.singleSpeech : room.singleSpeech === true,
+    winCondition: [GAME_WIN_CONDITION.KILL_HALF_ROLE, GAME_WIN_CONDITION.KILL_ALL].includes(extra.winCondition)
+      ? extra.winCondition
+      : ([GAME_WIN_CONDITION.KILL_HALF_ROLE, GAME_WIN_CONDITION.KILL_ALL].includes(room.winCondition)
+          ? room.winCondition
+          : MODE[room.mode]?.CONFIG_DEFAULT.winCondition),
     predictorActionTime: nightTime,
     wolfActionTime: nightTime,
     witchActionTime: nightTime,
@@ -39,7 +51,7 @@ async function saveActionOrFail(ctx, game, action, from, to, duplicateMessage) {
 }
 
 export async function gameStart(ctx) {
-  const { roomId, mode, config: configData } = ctx.request.body
+  const { roomId } = ctx.request.body
   if (isEmpty(roomId)) {
     ctx.body = Result.fail(-1, 'roomId不能为空')
     return
@@ -49,31 +61,53 @@ export async function gameStart(ctx) {
     ctx.body = Result.fail(-1, '房间不存在')
     return
   }
-  if (room.status === ROOM_STATUS.GOING) {
-    ctx.body = Result.fail(-1, '游戏已经开始')
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
     return
   }
   if (room.owner !== ctx.userInfo.username && ctx.userInfo.role !== 'admin') {
     ctx.body = Result.fail(-1, '只有房主才能开始游戏')
     return
   }
-  const seatedPlayers = room.seats.filter((s) => s)
-  if (!ALLOWED_GAME_MODES.includes(room.mode)) {
-    ctx.body = Result.fail(-1, '不支持的游戏模式')
-    return
-  }
-  const modeConfig = MODE[room.mode]
-  if (seatedPlayers.length !== modeConfig.count) {
-    ctx.body = Result.fail(-1, `玩家数量不足，需要${modeConfig.count}人`)
+
+  const outcome = await withRoomMutation(roomId, async () => {
+    const freshRoom = await Room.findById(roomId)
+    if (!freshRoom) return { error: '房间不存在' }
+    if (freshRoom.status === ROOM_STATUS.GOING) return { error: '游戏已经开始' }
+    if (freshRoom.status === ROOM_STATUS.INVALID) return { error: '房间已关闭' }
+    if (isRoomExpired(freshRoom)) return { error: '房间已过期', code: ROOM_ERROR_CODE.EXPIRED }
+    if (freshRoom.owner !== ctx.userInfo.username && ctx.userInfo.role !== 'admin') {
+      return { error: '只有房主才能开始游戏' }
+    }
+    if (!ALLOWED_GAME_MODES.includes(freshRoom.mode)) return { error: '不支持的游戏模式' }
+    const modeConfig = MODE[freshRoom.mode]
+    const seatedPlayers = (freshRoom.seats || []).filter((s) => s)
+    if (seatedPlayers.length !== modeConfig.count) {
+      return { error: `玩家数量不足，需要${modeConfig.count}人` }
+    }
+
+    const game = await gameService.createNewGame(roomId, buildGameConfig(freshRoom))
+    await Room.findByIdAndUpdate(roomId, { status: ROOM_STATUS.GOING, gameId: String(game._id) })
+    await roomService.touchRoomActivity(roomId)
+    return { game, room: freshRoom }
+  })
+
+  if (outcome.error) {
+    ctx.body = Result.fail(outcome.code || -1, outcome.error)
     return
   }
 
-  const game = await gameService.createNewGame(roomId, buildGameConfig(room, configData))
-  await Room.findByIdAndUpdate(roomId, { status: ROOM_STATUS.GOING, gameId: String(game._id) })
-  await roomService.touchRoomActivity(roomId)
-
+  const { game, room: freshRoom } = outcome
   io?.to('room:' + roomId).emit('gameStart')
   io?.to('lobby').emit('refreshLobby')
+  await roomEventService.tryRecordRoomNotice({
+    roomId,
+    gameId: String(game._id),
+    action: ROOM_EVENT_ACTION.GAME_START,
+    actor: roomEventService.resolveRoomActor(freshRoom, ctx.userInfo),
+    requestId: ctx.request.body?.requestId || null
+  })
   await gameService.startStageTimer(String(game._id), game)
   ctx.body = Result.success({ gameId: String(game._id) })
 }
@@ -98,10 +132,16 @@ export async function gameInfo(ctx) {
     ctx.body = Result.fail(-1, '房间与游戏不匹配')
     return
   }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
+    return
+  }
   if (!roomService.canAccessRoom(room, ctx.userInfo)) {
     ctx.body = Result.fail(-1, '无权访问该房间')
     return
   }
+  const ownerUser = await User.findOne({ username: room.owner }, { username: 1, name: 1 })
   const username = ctx.userInfo.username
   const currentPlayer = await Player.findOne({ roomId: game.roomId, gameId: String(gameId), username })
   const isObserver = !currentPlayer && isOb(room, username)
@@ -177,74 +217,102 @@ export async function gameInfo(ctx) {
     voteSelections,
     remainingTime,
     lastWordPlayers: game.lastWordPlayers || [],
-    currentLastWordPosition: game.currentLastWordPosition ?? -1
+    currentLastWordPosition: game.currentLastWordPosition ?? -1,
+    speechTurnId: game.speechTurnId || null,
+    singleSpeech: game.singleSpeech === true,
+    winCondition: game.winCondition ?? MODE[game.mode]?.CONFIG_DEFAULT.winCondition ?? GAME_WIN_CONDITION.KILL_HALF_ROLE,
+    stateVersion: game.stateVersion ?? 0,
+    owner: room.owner,
+    ownerName: ownerUser?.name || room.owner,
+    expiresAt: getRoomExpiresAt(room)
   })
 }
 
 export async function nextStage(ctx) {
-  const { roomId, gameId, role } = ctx.request.body
+  const { roomId, gameId, role, requestId } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId)) {
     ctx.body = Result.fail(-1, '参数不能为空')
     return
   }
-  const game = await Game.findById(gameId)
-  if (!game) {
-    ctx.body = Result.fail(-1, '游戏不存在')
+  const room = await Room.findById(roomId)
+  if (!room) {
+    ctx.body = Result.fail(-1, '房间不存在')
     return
   }
-  if (game.status === GAME_STATUS.FINISHED) {
-    ctx.body = Result.fail(-1, '游戏已结束')
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
     return
   }
-
-  // Disallow manual advancing of night stages (1: PREDICTOR_STAGE, 2: WOLF_STAGE, 3: WITCH_STAGE)
-  if ([GAME_STAGE.PREDICTOR_STAGE, GAME_STAGE.WOLF_STAGE, GAME_STAGE.WITCH_STAGE].includes(game.stage)) {
-    ctx.body = Result.fail(-1, '黑夜行动阶段必须等待时间结束，不能提前推进')
-    return
-  }
-
-  const currentUser = ctx.userInfo
-  const room = await Room.findById(game.roomId)
-  const currentPlayer = await Player.findOne({ roomId, gameId: String(gameId), username: currentUser.username })
-  const isObserver = !currentPlayer && isOb(room, currentUser.username)
-
-  if (!isObserver && !currentPlayer) {
-    ctx.body = Result.fail(-1, '未查询到你在该游戏中')
+  if (String(room.gameId || '') !== String(gameId)) {
+    ctx.body = Result.fail(-1, '当前对局已结束，请刷新页面')
     return
   }
 
-  if (role) {
-    if (!currentPlayer || role !== currentPlayer.role) {
-      ctx.body = Result.fail(-1, 'role身份前后端校验不通过')
-      return
+  const outcome = await withRoomMutation(roomId, async () => {
+    const freshRoom = await Room.findById(roomId)
+    const game = await Game.findById(gameId)
+    if (!freshRoom || !game) return { error: '游戏不存在' }
+    if (freshRoom.status === ROOM_STATUS.INVALID) return { error: '房间已关闭', code: ROOM_ERROR_CODE.CLOSED }
+    if (isRoomExpired(freshRoom)) return { error: '房间已过期', code: ROOM_ERROR_CODE.EXPIRED }
+    if (String(freshRoom.gameId || '') !== String(gameId)) return { error: '当前对局已结束，请刷新页面' }
+    if (game.status !== GAME_STATUS.GOING) return { error: '游戏已结束' }
+
+    // Disallow manual advancing of night stages (1: PREDICTOR_STAGE, 2: WOLF_STAGE, 3: WITCH_STAGE)
+    if ([GAME_STAGE.PREDICTOR_STAGE, GAME_STAGE.WOLF_STAGE, GAME_STAGE.WITCH_STAGE].includes(game.stage)) {
+      return { error: '黑夜行动阶段必须等待时间结束，不能提前推进' }
     }
-    const stageCheck = {
-      [GAME_ROLE.PREDICTOR]: GAME_STAGE.PREDICTOR_STAGE,
-      [GAME_ROLE.WOLF]: GAME_STAGE.WOLF_STAGE,
-      [GAME_ROLE.WITCH]: GAME_STAGE.WITCH_STAGE
+
+    const currentUser = ctx.userInfo
+    const currentPlayer = await Player.findOne({ roomId, gameId: String(gameId), username: currentUser.username })
+    const isObserver = !currentPlayer && isOb(freshRoom, currentUser.username)
+    if (!isObserver && !currentPlayer) {
+      return { error: '未查询到你在该游戏中' }
     }
-    if (!stageCheck[role]) {
-      ctx.body = Result.fail(-1, '当前阶段不能由该角色主动结束')
-      return
+
+    let isManager = false
+    if (role) {
+      if (!currentPlayer || role !== currentPlayer.role) {
+        return { error: 'role身份前后端校验不通过' }
+      }
+      const stageCheck = {
+        [GAME_ROLE.PREDICTOR]: GAME_STAGE.PREDICTOR_STAGE,
+        [GAME_ROLE.WOLF]: GAME_STAGE.WOLF_STAGE,
+        [GAME_ROLE.WITCH]: GAME_STAGE.WITCH_STAGE
+      }
+      if (!stageCheck[role]) {
+        return { error: '当前阶段不能由该角色主动结束' }
+      }
+      if (game.stage !== stageCheck[role]) {
+        return { error: 'role身份前后端校验不通过（不是你的回合）' }
+      }
+    } else {
+      isManager = freshRoom.owner === currentUser.username || currentUser.role === 'admin'
+      if (!isManager) {
+        return { error: '您不是房主，无权进行此操作' }
+      }
     }
-    if (game.stage !== stageCheck[role]) {
-      ctx.body = Result.fail(-1, 'role身份前后端校验不通过（不是你的回合）')
-      return
-    }
-  } else if (room.owner !== currentUser.username && currentUser.role !== 'admin') {
-    ctx.body = Result.fail(-1, '您不是房主，无权进行此操作')
+
+    stopGameTimer(gameId)
+    await new Promise((r) => setTimeout(r, 200))
+    await gameService.moveToNextStage(gameId)
+    return { ok: true, isManager, room: freshRoom, gameId: String(gameId) }
+  })
+
+  if (outcome.error) {
+    ctx.body = Result.fail(outcome.code || -1, outcome.error)
     return
   }
 
-  const timerId = timers.get(String(gameId))
-  if (timerId) {
-    cache.set('game-time-' + gameId, -1)
-    clearInterval(timerId)
-    timers.delete(String(gameId))
+  if (outcome.isManager) {
+    await roomEventService.tryRecordRoomNotice({
+      roomId,
+      gameId,
+      action: ROOM_EVENT_ACTION.NEXT_STAGE,
+      actor: roomEventService.resolveRoomActor(outcome.room, ctx.userInfo),
+      requestId: requestId || null
+    })
   }
-
-  await new Promise((r) => setTimeout(r, 200))
-  await gameService.moveToNextStage(gameId)
   ctx.body = Result.success('操作成功')
 }
 
@@ -266,6 +334,11 @@ export async function commonGameRecord(ctx) {
   }
   if (String(room._id) !== String(roomId)) {
     ctx.body = Result.fail(-1, '房间与游戏不匹配')
+    return
+  }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
     return
   }
   if (!roomService.canAccessRoom(room, ctx.userInfo)) {
@@ -336,7 +409,8 @@ export async function checkPlayer(ctx) {
     return
   }
   const game = await Game.findById(gameId)
-  if (!game || game.status === GAME_STATUS.FINISHED) {
+  if (!game || game.status !== GAME_STATUS.GOING) {
+    // FINISHED and EXCEPTION (room expired) both mean no further actions.
     ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
@@ -404,7 +478,8 @@ export async function assaultPlayer(ctx) {
     return
   }
   const game = await Game.findById(gameId)
-  if (!game || game.status === GAME_STATUS.FINISHED) {
+  if (!game || game.status !== GAME_STATUS.GOING) {
+    // FINISHED and EXCEPTION (room expired) both mean no further actions.
     ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
@@ -451,7 +526,8 @@ export async function antidotePlayer(ctx) {
     return
   }
   const game = await Game.findById(gameId)
-  if (!game || game.status === GAME_STATUS.FINISHED) {
+  if (!game || game.status !== GAME_STATUS.GOING) {
+    // FINISHED and EXCEPTION (room expired) both mean no further actions.
     ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
@@ -509,7 +585,8 @@ export async function votePlayer(ctx) {
     return
   }
   const game = await Game.findById(gameId)
-  if (!game || game.status === GAME_STATUS.FINISHED) {
+  if (!game || game.status !== GAME_STATUS.GOING) {
+    // FINISHED and EXCEPTION (room expired) both mean no further actions.
     ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
@@ -565,7 +642,8 @@ export async function poisonPlayer(ctx) {
     return
   }
   const game = await Game.findById(gameId)
-  if (!game || game.status === GAME_STATUS.FINISHED) {
+  if (!game || game.status !== GAME_STATUS.GOING) {
+    // FINISHED and EXCEPTION (room expired) both mean no further actions.
     ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
@@ -614,7 +692,8 @@ export async function shootPlayer(ctx) {
     return
   }
   const game = await Game.findById(gameId)
-  if (!game || game.status === GAME_STATUS.FINISHED) {
+  if (!game || game.status !== GAME_STATUS.GOING) {
+    // FINISHED and EXCEPTION (room expired) both mean no further actions.
     ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
@@ -681,36 +760,56 @@ export async function shootPlayer(ctx) {
 }
 
 export async function nextLastWordSpeaker(ctx) {
-  const { roomId, gameId } = ctx.request.body
+  const { roomId, gameId, requestId } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId)) {
     ctx.body = Result.fail(-1, '参数不能为空')
     return
   }
-  const game = await Game.findById(gameId)
-  if (!game || game.status !== GAME_STATUS.GOING) {
-    ctx.body = Result.fail(-1, '游戏不存在或已结束')
-    return
-  }
-  if (game.stage !== GAME_STAGE.EXILE_FINISH_STAGE) {
-    ctx.body = Result.fail(-1, '当前不是遗言阶段')
-    return
-  }
-  const currentUser = ctx.userInfo
-  const currentPlayer = await Player.findOne({ gameId: String(gameId), username: currentUser.username })
   const room = await Room.findById(roomId)
-  const isCurrentSpeaker = currentPlayer && currentPlayer.position === game.currentLastWordPosition
-  const isOwner = room && (room.owner === currentUser.username || currentUser.role === 'admin')
-  if (!isCurrentSpeaker && !isOwner) {
-    ctx.body = Result.fail(-1, '无权操作')
+  if (!room) {
+    ctx.body = Result.fail(-1, '房间不存在')
     return
   }
-  const timerId = timers.get(String(gameId))
-  if (timerId) {
-    clearInterval(timerId)
-    timers.delete(String(gameId))
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
+    return
   }
-  cache.set('game-time-' + gameId, 0)
-  await gameService.advanceLastWordSpeaker(gameId)
+
+  const outcome = await withRoomMutation(roomId, async () => {
+    const freshRoom = await Room.findById(roomId)
+    const game = await Game.findById(gameId)
+    if (!freshRoom || !game || game.status !== GAME_STATUS.GOING) return { error: '游戏不存在或已结束' }
+    if (freshRoom.status === ROOM_STATUS.INVALID) return { error: '房间已关闭', code: ROOM_ERROR_CODE.CLOSED }
+    if (isRoomExpired(freshRoom)) return { error: '房间已过期', code: ROOM_ERROR_CODE.EXPIRED }
+    if (String(freshRoom.gameId || '') !== String(gameId)) return { error: '当前对局已结束，请刷新页面' }
+    if (game.stage !== GAME_STAGE.EXILE_FINISH_STAGE) return { error: '当前不是遗言阶段' }
+
+    const currentUser = ctx.userInfo
+    const currentPlayer = await Player.findOne({ gameId: String(gameId), username: currentUser.username })
+    const isCurrentSpeaker = currentPlayer && currentPlayer.position === game.currentLastWordPosition
+    const isManager = freshRoom.owner === currentUser.username || currentUser.role === 'admin'
+    if (!isCurrentSpeaker && !isManager) return { error: '无权操作' }
+
+    stopGameTimer(gameId)
+    const advance = await gameService.advanceLastWordSpeakerUnlocked(gameId)
+    if (!advance.changed) return { error: '遗言回合已更新，请刷新页面后重试' }
+    return { ok: true, managerActed: isManager && !isCurrentSpeaker, room: freshRoom }
+  })
+
+  if (outcome.error) {
+    ctx.body = Result.fail(outcome.code || -1, outcome.error)
+    return
+  }
+  if (outcome.managerActed) {
+    await roomEventService.tryRecordRoomNotice({
+      roomId,
+      gameId,
+      action: ROOM_EVENT_ACTION.NEXT_LAST_WORD_SPEAKER,
+      actor: roomEventService.resolveRoomActor(outcome.room, ctx.userInfo),
+      requestId: requestId || null
+    })
+  }
   ctx.body = Result.success()
 }
 
@@ -733,44 +832,64 @@ export async function gameResult(ctx) {
 }
 
 export async function gameDestroy(ctx) {
-  const { roomId, gameId } = ctx.request.body
+  const { roomId, gameId, requestId } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId)) {
     ctx.body = Result.fail(-1, '参数不能为空')
     return
   }
-  const game = await Game.findById(gameId)
-  if (!game) {
-    ctx.body = Result.fail(-1, '游戏不存在')
-    return
-  }
-  const room = await Room.findById(game.roomId)
+  const room = await Room.findById(roomId)
   if (!room) {
     ctx.body = Result.fail(-1, '房间不存在')
+    return
+  }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
     return
   }
   if (room.owner !== ctx.userInfo.username && ctx.userInfo.role !== 'admin') {
     ctx.body = Result.fail(-1, '只有房主角色才能结束游戏')
     return
   }
-  await Game.findByIdAndUpdate(gameId, { status: GAME_STATUS.EXCEPTION })
-  await recordService.gameOverRecord(game)
 
-  const timerId = timers.get(String(gameId))
-  if (timerId) {
-    cache.set('game-time-' + gameId, -1)
-    clearInterval(timerId)
-    timers.delete(String(gameId))
+  const outcome = await withRoomMutation(roomId, async () => {
+    const freshRoom = await Room.findById(roomId)
+    const game = await Game.findById(gameId)
+    if (!freshRoom || !game) return { error: '游戏不存在' }
+    if (freshRoom.status === ROOM_STATUS.INVALID) return { error: '房间已关闭', code: ROOM_ERROR_CODE.CLOSED }
+    if (isRoomExpired(freshRoom)) return { error: '房间已过期', code: ROOM_ERROR_CODE.EXPIRED }
+    if (String(game.roomId) !== String(roomId)) return { error: '房间与游戏不匹配' }
+    if (String(freshRoom.gameId || '') !== String(gameId)) return { error: '当前对局已结束，请刷新页面' }
+    if (freshRoom.owner !== ctx.userInfo.username && ctx.userInfo.role !== 'admin') {
+      return { error: '只有房主角色才能结束游戏' }
+    }
+
+    stopGameTimer(gameId)
+    await Game.findByIdAndUpdate(gameId, { status: GAME_STATUS.EXCEPTION })
+    await recordService.gameOverRecord(game)
+    await Room.findByIdAndUpdate(roomId, { status: ROOM_STATUS.READY, gameId: null })
+    await roomService.touchRoomActivity(roomId)
+    return { ok: true, room: freshRoom, gameId: String(gameId) }
+  })
+
+  if (outcome.error) {
+    ctx.body = Result.fail(outcome.code || -1, outcome.error)
+    return
   }
-
-  await Room.findByIdAndUpdate(game.roomId, { status: ROOM_STATUS.READY, gameId: null })
-  await roomService.touchRoomActivity(game.roomId)
-  io?.to('room:' + game.roomId).emit('reStart')
+  io?.to('room:' + roomId).emit('reStart')
   io?.to('lobby').emit('refreshLobby')
+  await roomEventService.tryRecordRoomNotice({
+    roomId,
+    gameId,
+    action: ROOM_EVENT_ACTION.GAME_DESTROY,
+    actor: roomEventService.resolveRoomActor(outcome.room, ctx.userInfo),
+    requestId: requestId || null
+  })
   ctx.body = Result.success('ok')
 }
 
 export async function gameAgain(ctx) {
-  const { roomId } = ctx.request.body
+  const { roomId, requestId } = ctx.request.body
   if (isEmpty(roomId)) {
     ctx.body = Result.fail(-1, 'roomId不能为空')
     return
@@ -780,14 +899,43 @@ export async function gameAgain(ctx) {
     ctx.body = Result.fail(-1, '房间不存在')
     return
   }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
+    return
+  }
   if (room.owner !== ctx.userInfo.username && ctx.userInfo.role !== 'admin') {
     ctx.body = Result.fail(-1, '只有房主才能重新开始游戏')
     return
   }
-  await Room.findByIdAndUpdate(roomId, { status: ROOM_STATUS.READY, gameId: null })
-  await roomService.touchRoomActivity(roomId)
+
+  const outcome = await withRoomMutation(roomId, async () => {
+    const freshRoom = await Room.findById(roomId)
+    if (!freshRoom) return { error: '房间不存在' }
+    if (freshRoom.status === ROOM_STATUS.INVALID) return { error: '房间已关闭', code: ROOM_ERROR_CODE.CLOSED }
+    if (isRoomExpired(freshRoom)) return { error: '房间已过期', code: ROOM_ERROR_CODE.EXPIRED }
+    if (freshRoom.owner !== ctx.userInfo.username && ctx.userInfo.role !== 'admin') {
+      return { error: '只有房主才能重新开始游戏' }
+    }
+    if (freshRoom.gameId) stopGameTimer(freshRoom.gameId)
+    await Room.findByIdAndUpdate(roomId, { status: ROOM_STATUS.READY, gameId: null })
+    await roomService.touchRoomActivity(roomId)
+    return { ok: true, room: freshRoom, gameId: freshRoom.gameId ? String(freshRoom.gameId) : null }
+  })
+
+  if (outcome.error) {
+    ctx.body = Result.fail(outcome.code || -1, outcome.error)
+    return
+  }
   io?.to('room:' + roomId).emit('reStart')
   io?.to('lobby').emit('refreshLobby')
+  await roomEventService.tryRecordRoomNotice({
+    roomId,
+    gameId: outcome.gameId,
+    action: ROOM_EVENT_ACTION.GAME_AGAIN,
+    actor: roomEventService.resolveRoomActor(outcome.room, ctx.userInfo),
+    requestId: requestId || null
+  })
   ctx.body = Result.success('ok')
 }
 
@@ -819,7 +967,10 @@ export async function gameRecent(ctx) {
     return
   }
   const room = await Room.findById(game.roomId)
-  if (!room) {
+  if (!room || room.status === ROOM_STATUS.INVALID || isRoomExpired(room)) {
+    if (room && room.status !== ROOM_STATUS.INVALID && isRoomExpired(room)) {
+      await ensureRoomUsable(room)
+    }
     ctx.body = Result.success(null)
     return
   }
@@ -834,56 +985,79 @@ export async function gameRecent(ctx) {
 }
 
 export async function nextSpeaker(ctx) {
-  const { roomId, gameId } = ctx.request.body
+  const { roomId, gameId, speechTurnId, requestId } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId)) {
     ctx.body = Result.fail(-1, '参数不能为空')
     return
   }
-  const game = await Game.findById(gameId)
-  if (!game || game.status === GAME_STATUS.FINISHED) {
-    ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
-    return
-  }
-  if (game.stage !== GAME_STAGE.SPEAK_STAGE) {
-    ctx.body = Result.fail(-1, '当前不是发言阶段')
-    return
-  }
-  const room = await Room.findById(game.roomId)
+  const room = await Room.findById(roomId)
   if (!room) {
     ctx.body = Result.fail(-1, '房间不存在')
     return
   }
-  if (String(room._id) !== String(roomId)) {
-    ctx.body = Result.fail(-1, '房间与游戏不匹配')
-    return
-  }
-  const currentUser = ctx.userInfo
-  const isManager = room.owner === currentUser.username || currentUser.role === 'admin'
-  const currentPlayer = await Player.findOne({ roomId: game.roomId, gameId: String(gameId), username: currentUser.username })
-  if (!currentPlayer && !isManager) {
-    ctx.body = Result.fail(-1, '未查询到你在该游戏中')
-    return
-  }
-  // Only the current speaker (to end their own turn) or room owner can advance
-  if (!isManager && currentPlayer.position !== game.currentSpeakerPosition) {
-    ctx.body = Result.fail(-1, '还未轮到你发言')
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
     return
   }
 
-  // Stop the timer first, then delegate to shared autoAdvanceSpeaker logic
-  const timerId = timers.get(String(gameId))
-  if (timerId) {
-    cache.set('game-time-' + gameId, -1)
-    clearInterval(timerId)
-    timers.delete(String(gameId))
-  }
+  const outcome = await withRoomMutation(roomId, async () => {
+    const freshRoom = await Room.findById(roomId)
+    const game = await Game.findById(gameId)
+    if (!freshRoom || !game) return { error: '游戏不存在' }
+    if (freshRoom.status === ROOM_STATUS.INVALID) return { error: '房间已关闭', code: ROOM_ERROR_CODE.CLOSED }
+    if (isRoomExpired(freshRoom)) return { error: '房间已过期', code: ROOM_ERROR_CODE.EXPIRED }
+    if (String(freshRoom._id) !== String(roomId)) return { error: '房间与游戏不匹配' }
+    if (String(freshRoom.gameId || '') !== String(gameId)) return { error: '当前对局已结束，请刷新页面' }
+    if (game.status !== GAME_STATUS.GOING) return { error: '游戏已结束' }
+    if (game.stage !== GAME_STAGE.SPEAK_STAGE) return { error: '当前不是发言阶段' }
+    if (speechTurnId && game.speechTurnId !== speechTurnId) {
+      // Stale turn is a normal retryable conflict, not a closed room.
+      return { error: '发言回合已更新，请刷新页面后重试' }
+    }
 
-  await gameService.autoAdvanceSpeaker(gameId)
+    const currentUser = ctx.userInfo
+    const isManager = freshRoom.owner === currentUser.username || currentUser.role === 'admin'
+    const currentPlayer = await Player.findOne({ roomId, gameId: String(gameId), username: currentUser.username })
+    if (!currentPlayer && !isManager) {
+      return { error: '未查询到你在该游戏中' }
+    }
+    if (!isManager && currentPlayer.position !== game.currentSpeakerPosition) {
+      return { error: '还未轮到你发言' }
+    }
+    // Owner/admin can advance an ongoing turn; the current speaker can end their own.
+    const managerActed = isManager && (!currentPlayer || currentPlayer.position !== game.currentSpeakerPosition)
+
+    stopGameTimer(gameId)
+    const advance = await gameService.advanceSpeakerUnlocked(gameId, {
+      expectedTurnId: speechTurnId || game.speechTurnId,
+      expectedSpeakerPosition: game.currentSpeakerPosition,
+      source: isManager ? 'manager' : 'self'
+    })
+    if (!advance.changed) {
+      return { error: '发言回合已更新，请刷新页面后重试' }
+    }
+    return { ok: true, managerActed, room: freshRoom, gameId: String(gameId) }
+  })
+
+  if (outcome.error) {
+    ctx.body = Result.fail(outcome.code || -1, outcome.error)
+    return
+  }
+  if (outcome.managerActed) {
+    await roomEventService.tryRecordRoomNotice({
+      roomId,
+      gameId,
+      action: ROOM_EVENT_ACTION.NEXT_SPEAKER,
+      actor: roomEventService.resolveRoomActor(outcome.room, ctx.userInfo),
+      requestId: requestId || null
+    })
+  }
   ctx.body = Result.success('ok')
 }
 
 export async function restartGame(ctx) {
-  const { roomId } = ctx.request.body
+  const { roomId, gameId: expectedGameId, requestId } = ctx.request.body
   if (isEmpty(roomId)) {
     ctx.body = Result.fail(-1, 'roomId不能为空')
     return
@@ -893,43 +1067,78 @@ export async function restartGame(ctx) {
     ctx.body = Result.fail(-1, '房间不存在')
     return
   }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
+    return
+  }
   if (room.owner !== ctx.userInfo.username && ctx.userInfo.role !== 'admin') {
     ctx.body = Result.fail(-1, '只有房主才能重开游戏')
     return
   }
 
-  // Stop any running timer
-  if (room.gameId) {
-    const timerId = timers.get(String(room.gameId))
-    if (timerId) {
-      cache.set('game-time-' + room.gameId, -1)
-      clearInterval(timerId)
-      timers.delete(String(room.gameId))
+  const outcome = await withRoomMutation(roomId, async () => {
+    const freshRoom = await Room.findById(roomId)
+    if (!freshRoom) return { error: '房间不存在' }
+    if (freshRoom.status === ROOM_STATUS.INVALID) return { error: '房间已关闭', code: ROOM_ERROR_CODE.CLOSED }
+    if (isRoomExpired(freshRoom)) return { error: '房间已过期', code: ROOM_ERROR_CODE.EXPIRED }
+    if (freshRoom.owner !== ctx.userInfo.username && ctx.userInfo.role !== 'admin') {
+      return { error: '只有房主才能重开游戏' }
     }
-    // Mark old game as exception
-    await Game.findByIdAndUpdate(room.gameId, { status: GAME_STATUS.EXCEPTION })
-  }
+    // A stale restart request (double-click / old page) must never reset the new game.
+    if (expectedGameId && String(freshRoom.gameId || '') !== String(expectedGameId)) {
+      return { error: '当前对局已更新，请刷新页面后重试' }
+    }
+    const modeConfig = MODE[freshRoom.mode]
+    if (!modeConfig) return { error: '不支持的游戏模式' }
+    const seatedPlayers = (freshRoom.seats || []).filter((s) => s)
+    if (seatedPlayers.length !== modeConfig.count) {
+      return { error: `玩家数量不足，需要${modeConfig.count}人` }
+    }
 
-  // Preserve non-timer config from old game; timers come from room settings
-  let configData = {}
-  if (room.gameId) {
-    const oldGame = await Game.findById(room.gameId)
-    if (oldGame) {
-      configData = {
-        witchSaveSelf: oldGame.witchSaveSelf,
-        winCondition: oldGame.winCondition,
-        flatTicket: oldGame.flatTicket,
+    const oldGameId = freshRoom.gameId ? String(freshRoom.gameId) : null
+    let configData = {}
+    if (oldGameId) {
+      const oldGame = await Game.findById(oldGameId)
+      if (oldGame) {
+        configData = {
+          witchSaveSelf: oldGame.witchSaveSelf,
+          winCondition: oldGame.winCondition,
+          flatTicket: oldGame.flatTicket,
+          singleSpeech: oldGame.singleSpeech === true
+        }
       }
+      stopGameTimer(oldGameId)
+      cache.del(`wolf-selections-${oldGameId}`)
+      cache.del(`predictor-selection-${oldGameId}`)
+      cache.del(`witch-selections-${oldGameId}`)
+      // Mark old game as exception
+      await Game.findByIdAndUpdate(oldGameId, { status: GAME_STATUS.EXCEPTION })
     }
+
+    const game = await gameService.createNewGame(roomId, buildGameConfig(freshRoom, configData))
+    await Room.findByIdAndUpdate(roomId, { status: ROOM_STATUS.GOING, gameId: String(game._id) })
+    await roomService.touchRoomActivity(roomId)
+    return { ok: true, game, oldGameId, room: freshRoom }
+  })
+
+  if (outcome.error) {
+    ctx.body = Result.fail(outcome.code || -1, outcome.error)
+    return
   }
 
-  const game = await gameService.createNewGame(roomId, buildGameConfig(room, configData))
-  await Room.findByIdAndUpdate(roomId, { status: ROOM_STATUS.GOING, gameId: String(game._id) })
-  await roomService.touchRoomActivity(roomId)
-
+  const { game } = outcome
   io?.to('room:' + roomId).emit('reStart')
   io?.to('room:' + roomId).emit('gameStart')
   io?.to('lobby').emit('refreshLobby')
+  await roomEventService.tryRecordRoomNotice({
+    roomId,
+    gameId: outcome.oldGameId,
+    newGameId: String(game._id),
+    action: ROOM_EVENT_ACTION.RESTART_GAME,
+    actor: roomEventService.resolveRoomActor(outcome.room, ctx.userInfo),
+    requestId: requestId || null
+  })
   await gameService.startStageTimer(String(game._id), game)
 
   ctx.body = Result.success({ gameId: String(game._id) })
@@ -944,6 +1153,16 @@ export async function getChatHistory(ctx) {
   const game = await Game.findById(gameId)
   if (!game) {
     ctx.body = Result.fail(-1, '游戏不存在')
+    return
+  }
+  const room = await Room.findById(roomId)
+  if (!room) {
+    ctx.body = Result.fail(-1, '房间不存在')
+    return
+  }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
     return
   }
   const currentUser = ctx.userInfo

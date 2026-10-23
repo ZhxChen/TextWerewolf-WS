@@ -1,22 +1,32 @@
-import { Game, Player, Action, Vision, Room, User } from '../models/index.js'
-import { GAME_STATUS, GAME_STAGE, GAME_ROLE, PLAYER_STATUS, PLAYER_ROLE_MAP, SKILL_MAP, VISION_STATUS, GAME_CAMP, GAME_WIN_CONDITION, GAME_TICKET_FLAT, MODE, BROADCAST_MAP, STAGE_MAP, SKILL_ACTION_KEY, SKILL_STATUS, GAME_OUT_REASON } from '../config/constants.js'
+import { Game, Player, Action, Vision, Room, User, ChatMessage } from '../models/index.js'
+import { GAME_STATUS, GAME_STAGE, GAME_ROLE, PLAYER_STATUS, PLAYER_ROLE_MAP, SKILL_MAP, VISION_STATUS, GAME_CAMP, GAME_WIN_CONDITION, GAME_TICKET_FLAT, MODE, BROADCAST_MAP, STAGE_MAP, SKILL_ACTION_KEY, SKILL_STATUS, GAME_OUT_REASON, ROOM_STATUS } from '../config/constants.js'
 import * as recordService from './recordService.js'
 import * as stageService from './stageService.js'
 import * as playerService from './playerService.js'
 import * as roomService from './roomService.js'
 import { getRandomNumberArray, getVisionKey, getRoleName, getCampByRole } from '../utils/helper.js'
-import { io, timers, cache, advancingGames } from '../state.js'
+import { io, timers, cache, advancingGames, timerTurns } from '../state.js'
+import { randomUUID } from 'node:crypto'
 import logger from '../utils/logger.js'
+import { withRoomMutation } from './roomLock.js'
+import { closeExpiredRoom, isRoomExpired } from './roomLifecycleService.js'
 
 const advancingSpeakers = new Set()
 const advancingLastWord = new Set()
 
 export async function createNewGame(roomId, config = {}) {
   const room = await Room.findById(roomId)
+  if (!room) throw new Error('房间不存在')
   const modeConfig = MODE[room.mode]
   const playerCount = modeConfig.count
 
   const roleAssignments = getRandomNumberArray(modeConfig.ROLE_MAP)
+  const winCondition = [GAME_WIN_CONDITION.KILL_HALF_ROLE, GAME_WIN_CONDITION.KILL_ALL].includes(config.winCondition)
+    ? config.winCondition
+    : (room.winCondition ?? modeConfig.CONFIG_DEFAULT.winCondition)
+  const singleSpeech = typeof config.singleSpeech === 'boolean'
+    ? config.singleSpeech
+    : (room.singleSpeech === true)
 
   const gameData = {
     roomId: String(roomId),
@@ -29,7 +39,10 @@ export async function createNewGame(roomId, config = {}) {
     mode: room.mode,
     playerCount,
     witchSaveSelf: config.witchSaveSelf ?? modeConfig.CONFIG_DEFAULT.witchSaveSelf,
-    winCondition: config.winCondition ?? modeConfig.CONFIG_DEFAULT.winCondition,
+    winCondition,
+    singleSpeech,
+    speechTurnId: null,
+    stateVersion: 0,
     flatTicket: config.flatTicket ?? modeConfig.CONFIG_DEFAULT.flatTicket,
     predictorActionTime: normalizeActionTime(config.predictorActionTime, modeConfig.CONFIG_DEFAULT.predictorActionTime, 10, 30),
     wolfActionTime: normalizeActionTime(config.wolfActionTime, modeConfig.CONFIG_DEFAULT.wolfActionTime, 10, 30),
@@ -309,13 +322,13 @@ export async function moveToNextStage(gameId) {
     if (settlement?.overrideNextStage) {
       const updateData = { stage: settlement.overrideNextStage }
       if (settlement.updateStack) updateData.stageStack = settlement.updateStack
-      await Game.findByIdAndUpdate(gameId, updateData)
+      await Game.findByIdAndUpdate(gameId, withVersion(updateData))
     } else {
       const nextStage = stack.pop()
       if (nextStage === undefined) {
         await moveToNightReady(gameId)
       } else {
-        await Game.findByIdAndUpdate(gameId, { stage: nextStage, stageStack: stack })
+        await Game.findByIdAndUpdate(gameId, withVersion({ stage: nextStage, stageStack: stack }))
       }
     }
 
@@ -331,11 +344,11 @@ export async function moveToNextStage(gameId) {
       if (updatedGame.day === 1 && deadPositions && deadPositions.length > 0) {
         // First night: inject last-words stage for all dead players
         const updatedStack = [...updatedGame.stageStack, GAME_STAGE.EXILE_FINISH_STAGE]
-        await Game.findByIdAndUpdate(gameId, {
+        await Game.findByIdAndUpdate(gameId, withVersion({
           stageStack: updatedStack,
           lastWordPlayers: shuffleArray(deadPositions),
           lastWordContext: 'night'
-        })
+        }))
         // Defer settleGameOver until after last words
       } else {
         const pendingShoot = await checkPendingHunterShoot(gameId)
@@ -349,7 +362,7 @@ export async function moveToNextStage(gameId) {
       }
 
       io?.to('room:' + updatedGame.roomId).emit('stageChange')
-      await startStageTimer(gameId, updatedGame)
+      await startStageTimer(gameId, await Game.findById(gameId))
       return
     }
     if (updatedGame.stage === GAME_STAGE.EXILE_FINISH_STAGE) {
@@ -367,17 +380,17 @@ export async function moveToNextStage(gameId) {
         }
         // Has hunter shoot pending: keep timer running for shoot window
       } else {
-        await Game.findByIdAndUpdate(gameId, { currentLastWordPosition: latestGame.lastWordPlayers[0] })
+        await Game.findByIdAndUpdate(gameId, withVersion({ currentLastWordPosition: latestGame.lastWordPlayers[0] }))
       }
     }
     if (updatedGame.stage === GAME_STAGE.READY) {
       io?.to('room:' + updatedGame.roomId).emit('stageChange')
-      await startStageTimer(gameId, updatedGame)
+      await startStageTimer(gameId, await Game.findById(gameId))
       return
     }
 
     io?.to('room:' + updatedGame.roomId).emit('stageChange')
-    await startStageTimer(gameId, updatedGame)
+    await startStageTimer(gameId, await Game.findById(gameId))
   } finally {
     advancingGames.delete(gameIdStr)
   }
@@ -461,10 +474,11 @@ export async function moveToNightReady(gameId) {
   const nextDay = game.day + 1
   const stageStack = buildStageStack(modeConfig)
 
-  await Game.findByIdAndUpdate(gameId, {
+  await Game.findByIdAndUpdate(gameId, withVersion({
     day: nextDay,
     stage: GAME_STAGE.READY,
     stageStack,
+    speechTurnId: null,
     pkCandidates: [],
     currentSpeakerPosition: -1,
     speakStartPosition: -1,
@@ -472,7 +486,7 @@ export async function moveToNightReady(gameId) {
     lastWordPlayers: [],
     lastWordContext: '',
     currentLastWordPosition: -1
-  })
+  }))
 
   const updatedGame = await Game.findById(gameId)
   await recordService.nightBeginRecord(updatedGame, updatedGame.day, GAME_STAGE.READY)
@@ -493,10 +507,57 @@ export async function recoverActiveGames() {
     logger.info(`[recovery] Found ${activeGames.length} active game(s) to recover`)
     for (const game of activeGames) {
       const gameId = String(game._id)
+      const room = await Room.findById(game.roomId)
+      if (!room || room.status === ROOM_STATUS.INVALID || isRoomExpired(room)) {
+        if (room && room.status !== ROOM_STATUS.INVALID && isRoomExpired(room)) {
+          try {
+            await closeExpiredRoom(room._id)
+          } catch (e) {
+            logger.error({ err: e }, `[recovery] Failed to close expired room ${room._id}`)
+          }
+        }
+        await Game.updateOne({ _id: game._id, status: GAME_STATUS.GOING }, { $set: { status: GAME_STATUS.EXCEPTION } })
+        logger.info(`[recovery] Skipped game ${gameId}: room missing, closed or expired`)
+        continue
+      }
+      if (String(room.gameId || '') !== gameId) {
+        await Game.updateOne({ _id: game._id, status: GAME_STATUS.GOING }, { $set: { status: GAME_STATUS.EXCEPTION } })
+        logger.warn(`[recovery] Game ${gameId} is not the room's current game; marked EXCEPTION`)
+        continue
+      }
+
+      let current = game
+      if (current.stage === GAME_STAGE.SPEAK_STAGE && !current.speechTurnId) {
+        const turnId = randomUUID()
+        await Game.findByIdAndUpdate(gameId, withVersion({ speechTurnId: turnId }))
+        current = await Game.findById(gameId)
+      }
+
+      // Crash recovery: the first one-shot speech message may have been persisted
+      // before the turn advance happened. Finish that turn now and never accept a
+      // second message for it.
+      if (current.stage === GAME_STAGE.SPEAK_STAGE && current.singleSpeech && current.speechTurnId) {
+        const accepted = await ChatMessage.exists({
+          gameId,
+          speechTurnId: current.speechTurnId,
+          channel: 'public'
+        })
+        if (accepted) {
+          logger.info(`[recovery] Completing accepted speech turn ${current.speechTurnId} for game ${gameId}`)
+          await withRoomMutation(current.roomId, () => advanceSpeakerUnlocked(gameId, {
+            expectedTurnId: current.speechTurnId,
+            expectedSpeakerPosition: current.currentSpeakerPosition,
+            source: 'recovery'
+          }))
+          current = await Game.findById(gameId)
+          if (!current || current.status !== GAME_STATUS.GOING) continue
+        }
+      }
+
       // Don't overwrite a timer that somehow already exists
       if (timers.has(gameId)) continue
-      logger.info(`[recovery] Restarting timer for game ${gameId} at stage ${game.stage}`)
-      await startStageTimer(gameId, game)
+      logger.info(`[recovery] Restarting timer for game ${gameId} at stage ${current.stage}`)
+      await startStageTimer(gameId, current)
     }
   } catch (e) {
     logger.error(`[recovery] Failed to recover active games: ${e.message}`)
@@ -542,15 +603,28 @@ export async function getStageTimerDuration(gameId, game) {
 }
 
 export async function startStageTimer(gameId, game) {
+  const key = String(gameId)
   // Clean up any existing timer to prevent duplicate intervals
-  const existingTimer = timers.get(String(gameId))
+  const existingTimer = timers.get(key)
   if (existingTimer) {
     clearInterval(existingTimer)
-    timers.delete(String(gameId))
+    timers.delete(key)
   }
+  timerTurns.delete(key)
 
   const duration = await getStageTimerDuration(gameId, game)
   if (!duration || duration <= 0) return
+
+  // Capture the exact turn/stage this timer belongs to. A callback that fires
+  // after a manual advance must never advance the new turn.
+  const timerMeta = {
+    turnId: game.speechTurnId || null,
+    stage: Number(game.stage),
+    day: Number(game.day),
+    speakerPosition: Number(game.currentSpeakerPosition ?? -1),
+    lastWordPosition: Number(game.currentLastWordPosition ?? -1)
+  }
+  timerTurns.set(key, timerMeta)
 
   const cacheKey = 'game-time-' + gameId
   cache.set(cacheKey, duration)
@@ -558,25 +632,45 @@ export async function startStageTimer(gameId, game) {
   io?.to('room:' + game.roomId).emit('timer', { refreshGame: false, time: duration })
 
   const timer = setInterval(async () => {
+    if (timers.get(key) !== timer) {
+      // A newer timer replaced this one — stop touching shared state.
+      clearInterval(timer)
+      return
+    }
     const current = cache.get(cacheKey)
     if (current === undefined || current <= 0) {
       clearInterval(timer)
-      timers.delete(String(gameId))
-      // Trigger auto-advance if time reached 0, or if cache was unexpectedly cleared (undefined)
-      if (current === 0 || current === undefined) {
+      if (timers.get(key) === timer) timers.delete(key)
+      timerTurns.delete(key)
+      if (current !== 0 && current !== undefined) return
+      if (current === undefined) {
+        logger.warn(`[timer] cache miss for game ${key} at stage ${timerMeta.stage}, forcing auto-advance`)
+      }
+      try {
         const g = await Game.findById(gameId)
-        if (g && g.status === GAME_STATUS.GOING) {
-          if (current === undefined) {
-            logger.warn(`[timer] cache miss for game ${gameId} at stage ${g.stage}, forcing auto-advance`)
-          }
-          if (g.stage === GAME_STAGE.SPEAK_STAGE) {
-            await autoAdvanceSpeaker(gameId)
-          } else if (g.stage === GAME_STAGE.EXILE_FINISH_STAGE) {
-            await advanceLastWordSpeaker(gameId)
-          } else {
-            await moveToNextStage(gameId)
-          }
+        if (!g || g.status !== GAME_STATUS.GOING) return
+        const room = await Room.findById(g.roomId)
+        if (!room || room.status === ROOM_STATUS.INVALID) return
+        if (isRoomExpired(room)) {
+          await closeExpiredRoom(room._id)
+          return
         }
+        if (Number(g.stage) !== timerMeta.stage || Number(g.day) !== timerMeta.day) return
+        if (g.stage === GAME_STAGE.SPEAK_STAGE) {
+          if (timerMeta.turnId && g.speechTurnId !== timerMeta.turnId) return
+          await withRoomMutation(g.roomId, () => advanceSpeakerUnlocked(gameId, {
+            expectedTurnId: timerMeta.turnId,
+            expectedSpeakerPosition: timerMeta.speakerPosition,
+            source: 'timer'
+          }))
+        } else if (g.stage === GAME_STAGE.EXILE_FINISH_STAGE) {
+          if (Number(g.currentLastWordPosition) !== timerMeta.lastWordPosition) return
+          await withRoomMutation(g.roomId, () => advanceLastWordSpeakerUnlocked(gameId))
+        } else {
+          await withRoomMutation(g.roomId, () => moveToNextStage(gameId))
+        }
+      } catch (e) {
+        logger.error({ err: e }, `[timer] auto-advance failed for game ${key}`)
       }
       return
     }
@@ -585,16 +679,45 @@ export async function startStageTimer(gameId, game) {
     io?.to('room:' + game.roomId).emit('timer', { refreshGame: false, time: next })
   }, 1000)
 
-  timers.set(String(gameId), timer)
+  timers.set(key, timer)
 }
 
-export async function autoAdvanceSpeaker(gameId) {
+/**
+ * External speech-advance entry: validates the expected turn under the room
+ * mutation lock, then advances exactly once.
+ */
+export async function autoAdvanceSpeaker(gameId, options = {}) {
+  const game = await Game.findById(gameId)
+  if (!game) return { changed: false, reason: 'missing' }
+  return withRoomMutation(game.roomId, () => advanceSpeakerUnlocked(gameId, options))
+}
+
+/**
+ * Unlocked internal advance. Callers that already hold the room mutation lock
+ * must use this to avoid a deadlock.
+ */
+export async function advanceSpeakerUnlocked(gameId, { expectedTurnId = null, expectedSpeakerPosition = null, source = 'unknown' } = {}) {
   const key = String(gameId) + '_speaker'
-  if (advancingSpeakers.has(key)) return
+  if (advancingSpeakers.has(key)) return { changed: false, reason: 'busy' }
   advancingSpeakers.add(key)
   try {
     const game = await Game.findById(gameId)
-    if (!game || game.stage !== GAME_STAGE.SPEAK_STAGE || game.status !== GAME_STATUS.GOING) return
+    if (!game || game.stage !== GAME_STAGE.SPEAK_STAGE || game.status !== GAME_STATUS.GOING) {
+      return { changed: false, reason: 'inactive' }
+    }
+    const room = await Room.findById(game.roomId)
+    if (!room || room.status === ROOM_STATUS.INVALID || isRoomExpired(room)) {
+      return { changed: false, reason: 'room_closed' }
+    }
+    // Stale turn/speaker commands are rejected outright; never "catch up" by
+    // advancing the latest player.
+    if (expectedTurnId && game.speechTurnId !== expectedTurnId) {
+      return { changed: false, reason: 'stale_turn' }
+    }
+    if (expectedSpeakerPosition !== null && expectedSpeakerPosition !== undefined
+      && Number(game.currentSpeakerPosition) !== Number(expectedSpeakerPosition)) {
+      return { changed: false, reason: 'stale_speaker' }
+    }
 
     let speakers = []
     if (game.pkCandidates && game.pkCandidates.length > 0) {
@@ -605,7 +728,7 @@ export async function autoAdvanceSpeaker(gameId) {
 
     if (speakers.length === 0) {
       await moveToNextStage(gameId)
-      return
+      return { changed: true, advanced: true, source }
     }
 
     const positions = speakers.map((p) => p.position)
@@ -617,12 +740,18 @@ export async function autoAdvanceSpeaker(gameId) {
 
     if (speakStartPosition !== -1 && nextPosition === speakStartPosition) {
       await moveToNextStage(gameId)
-    } else {
-      await Game.findByIdAndUpdate(gameId, { currentSpeakerPosition: nextPosition })
-      const updatedGame = await Game.findById(gameId)
-      io?.to('room:' + game.roomId).emit('stageChange')
-      await startStageTimer(gameId, updatedGame)
+      return { changed: true, advanced: true, source }
     }
+
+    const nextTurnId = randomUUID()
+    await Game.findByIdAndUpdate(gameId, withVersion({
+      currentSpeakerPosition: nextPosition,
+      speechTurnId: nextTurnId
+    }))
+    const updatedGame = await Game.findById(gameId)
+    io?.to('room:' + game.roomId).emit('stageChange')
+    await startStageTimer(gameId, await Game.findById(gameId))
+    return { changed: true, speechTurnId: nextTurnId, speakerPosition: nextPosition, source }
   } finally {
     advancingSpeakers.delete(key)
   }
@@ -633,12 +762,20 @@ function buildStageStack(modeConfig) {
 }
 
 export async function advanceLastWordSpeaker(gameId) {
+  const game = await Game.findById(gameId)
+  if (!game) return { changed: false, reason: 'missing' }
+  return withRoomMutation(game.roomId, () => advanceLastWordSpeakerUnlocked(gameId))
+}
+
+export async function advanceLastWordSpeakerUnlocked(gameId) {
   const gameIdStr = String(gameId) + '_lastword'
-  if (advancingLastWord.has(gameIdStr)) return
+  if (advancingLastWord.has(gameIdStr)) return { changed: false, reason: 'busy' }
   advancingLastWord.add(gameIdStr)
   try {
     const game = await Game.findById(gameId)
-    if (!game || game.stage !== GAME_STAGE.EXILE_FINISH_STAGE || game.status !== GAME_STATUS.GOING) return
+    if (!game || game.stage !== GAME_STAGE.EXILE_FINISH_STAGE || game.status !== GAME_STATUS.GOING) {
+      return { changed: false, reason: 'inactive' }
+    }
 
     const lastWordPlayers = game.lastWordPlayers || []
     const currentIdx = lastWordPlayers.indexOf(game.currentLastWordPosition)
@@ -646,17 +783,26 @@ export async function advanceLastWordSpeaker(gameId) {
 
     if (nextIdx >= lastWordPlayers.length) {
       await moveToNextStage(gameId)
-    } else {
-      const nextPosition = lastWordPlayers[nextIdx]
-      await Game.findByIdAndUpdate(gameId, { currentLastWordPosition: nextPosition })
-      const updatedGame = await Game.findById(gameId)
-      io?.to('room:' + game.roomId).emit('stageChange')
-      await startStageTimer(gameId, updatedGame)
+      return { changed: true, advanced: true }
     }
+    const nextPosition = lastWordPlayers[nextIdx]
+    await Game.findByIdAndUpdate(gameId, withVersion({ currentLastWordPosition: nextPosition }))
+    const updatedGame = await Game.findById(gameId)
+    io?.to('room:' + game.roomId).emit('stageChange')
+    await startStageTimer(gameId, await Game.findById(gameId))
+    return { changed: true, lastWordPosition: nextPosition }
   } finally {
     advancingLastWord.delete(gameIdStr)
   }
 }
+
+function withVersion(update = {}) {
+  return {
+    ...update,
+    $inc: { ...(update.$inc || {}), stateVersion: 1 }
+  }
+}
+
 
 function shuffleArray(arr) {
   const a = [...arr]

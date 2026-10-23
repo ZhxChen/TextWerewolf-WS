@@ -1,29 +1,71 @@
 import { Room, Game, User } from '../models/index.js'
 import { Result } from '../utils/response.js'
 import { createPassword, isEmpty } from '../utils/helper.js'
-import { io, userSockets, playerStatus } from '../state.js'
-import { ROOM_STATUS, MODE, GAME_STATUS, ALLOWED_GAME_MODES } from '../config/constants.js'
+import { io, userSockets, playerStatus, getUserSocketList } from '../state.js'
+import {
+  ROOM_STATUS,
+  MODE,
+  GAME_STATUS,
+  ALLOWED_GAME_MODES,
+  GAME_WIN_CONDITION,
+  ROOM_EVENT_ACTION,
+  ROOM_CLOSE_REASON,
+  ROOM_LIFETIME_MS,
+  ROOM_NOTICE_DEFAULT_LIMIT
+} from '../config/constants.js'
 import * as roomService from '../services/roomService.js'
+import * as roomEventService from '../services/roomEventService.js'
+import { closeRoom, ensureRoomUsable, getRoomExpiresAt, isRoomExpired } from '../services/roomLifecycleService.js'
+import { clearGameRuntime, clearRoomChatRateLimit } from '../services/timerService.js'
 
 export async function roomList(ctx) {
   const rooms = await Room.find({ status: { $ne: ROOM_STATUS.INVALID } }).sort({ createdAt: -1 })
-  const list = await Promise.all(rooms.map(async (r) => ({
-    _id: r._id,
-    name: r.name,
-    status: r.status,
-    mode: r.mode,
-    hasPassword: !!r.password,
-    owner: r.owner,
-    ob: r.ob,
-    count: r.count,
-    gameId: r.gameId,
-    seats: await parseSeatArray(r.seats, r.count)
-  })))
+  const visibleRooms = rooms.filter((r) => !isRoomExpired(r))
+  const ownerNameMap = await getOwnerNameMap(visibleRooms.map((r) => r.owner))
+  const list = []
+  for (const r of visibleRooms) {
+    list.push({
+      _id: r._id,
+      name: r.name,
+      status: r.status,
+      mode: r.mode,
+      hasPassword: !!r.password,
+      owner: r.owner,
+      ownerName: ownerNameMap[r.owner] || r.owner,
+      ob: r.ob,
+      count: r.count,
+      gameId: r.gameId,
+      expiresAt: getRoomExpiresAt(r),
+      singleSpeech: r.singleSpeech === true,
+      winCondition: r.winCondition ?? MODE[r.mode]?.CONFIG_DEFAULT.winCondition ?? GAME_WIN_CONDITION.KILL_HALF_ROLE,
+      seats: await parseSeatArray(r.seats, r.count)
+    })
+  }
   ctx.body = Result.success(list)
 }
 
+async function getOwnerNameMap(owners = []) {
+  const uniqueOwners = [...new Set(owners.filter(Boolean))]
+  if (uniqueOwners.length === 0) return {}
+  const users = await User.find({ username: { $in: uniqueOwners } }, { username: 1, name: 1 })
+  const map = {}
+  for (const user of users) map[user.username] = user.name || user.username
+  return map
+}
+
 export async function createRoom(ctx) {
-  const { name, password, mode = 'standard_9', remark, nightActionTime, speakActionTime, voteActionTime, chatRateLimit } = ctx.request.body
+  const {
+    name,
+    password,
+    mode = 'standard_9',
+    remark,
+    nightActionTime,
+    speakActionTime,
+    voteActionTime,
+    chatRateLimit,
+    singleSpeech,
+    winCondition
+  } = ctx.request.body
   const trimmedName = String(name || '').trim()
   if (trimmedName && (trimmedName.length < 2 || trimmedName.length > 16)) {
     ctx.body = Result.fail(-1, '房间名需为 2–16 个字')
@@ -36,11 +78,32 @@ export async function createRoom(ctx) {
     return
   }
   const enableChatRateLimit = chatRateLimit === false || chatRateLimit === 'false' ? false : true
-  const existingRoom = await Room.findOne({
+
+  // Explicit false / true must be preserved. Anything else is a bad request,
+  // never a silent `Boolean(value)` coercion.
+  if (singleSpeech !== undefined && singleSpeech !== null && typeof singleSpeech !== 'boolean') {
+    ctx.body = Result.fail(-1, '一次性发言配置格式错误')
+    return
+  }
+  const enableSingleSpeech = singleSpeech === undefined || singleSpeech === null ? true : singleSpeech
+
+  let roomWinCondition = MODE[mode]?.CONFIG_DEFAULT.winCondition ?? GAME_WIN_CONDITION.KILL_HALF_ROLE
+  if (winCondition !== undefined && winCondition !== null) {
+    if (typeof winCondition !== 'number'
+      || ![GAME_WIN_CONDITION.KILL_HALF_ROLE, GAME_WIN_CONDITION.KILL_ALL].includes(winCondition)) {
+      ctx.body = Result.fail(-1, '不支持的胜利规则')
+      return
+    }
+    roomWinCondition = winCondition
+  }
+
+  const existingRooms = await Room.find({
     status: { $ne: ROOM_STATUS.INVALID },
     $or: [{ owner: ctx.userInfo.username }, { seats: ctx.userInfo.username }]
   })
-  if (existingRoom) {
+  // An expired room must not block creating a new one; the sweep will close it.
+  const activeExistingRoom = existingRooms.find((room) => !isRoomExpired(room))
+  if (activeExistingRoom) {
     ctx.body = Result.fail(-1, '你已在其他房间中，请先退出原房间')
     return
   }
@@ -65,6 +128,10 @@ export async function createRoom(ctx) {
     speakActionTime: clampedSpeakTime,
     voteActionTime: clampedVoteTime,
     chatRateLimit: enableChatRateLimit,
+    singleSpeech: enableSingleSpeech,
+    winCondition: roomWinCondition,
+    // Fixed lifetime: created once, never extended by activity/restart.
+    expiresAt: new Date(Date.now() + ROOM_LIFETIME_MS),
     lastActivityAt: new Date()
   })
   io?.to('lobby').emit('refreshLobby')
@@ -82,6 +149,11 @@ export async function roomInfo(ctx) {
     ctx.body = Result.fail(-1, '房间不存在')
     return
   }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
+    return
+  }
   if (!roomService.canAccessRoom(room, ctx.userInfo)) {
     ctx.body = Result.fail(-1, '无权访问该房间')
     return
@@ -93,6 +165,7 @@ export async function roomInfo(ctx) {
       onlineStatus[seat.player] = playerStatus.get(seat.player)?.online ?? false
     }
   }
+  const ownerUser = await User.findOne({ username: room.owner }, { username: 1, name: 1 })
   const result = {
     _id: room._id,
     name: room.name,
@@ -100,6 +173,7 @@ export async function roomInfo(ctx) {
     mode: room.mode,
     hasPassword: !!room.password,
     owner: room.owner,
+    ownerName: ownerUser?.name || room.owner,
     ob: [],
     count: room.count,
     gameId: room.gameId,
@@ -107,6 +181,11 @@ export async function roomInfo(ctx) {
     nightActionTime: room.nightActionTime ?? 15,
     speakActionTime: room.speakActionTime ?? 60,
     voteActionTime: room.voteActionTime ?? 30,
+    singleSpeech: room.singleSpeech === true,
+    winCondition: room.winCondition ?? MODE[room.mode]?.CONFIG_DEFAULT.winCondition ?? GAME_WIN_CONDITION.KILL_HALF_ROLE,
+    expiresAt: getRoomExpiresAt(room),
+    closedAt: room.closedAt || null,
+    closeReason: room.closeReason || null,
     onlineStatus
   }
   ctx.body = Result.success(result)
@@ -121,6 +200,11 @@ export async function verifyRoomPassword(ctx) {
   const room = await Room.findById(id)
   if (!room) {
     ctx.body = Result.fail(-1, '房间不存在')
+    return
+  }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
     return
   }
   if (!(await roomService.verifyAndUpgradeRoomPassword(room, password))) {
@@ -141,13 +225,18 @@ export async function joinRoom(ctx) {
     ctx.body = Result.fail(-1, '房间不存在')
     return
   }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
+    return
+  }
   const username = ctx.userInfo.username
-  const occupiedRoom = await Room.findOne({
+  const occupiedRooms = await Room.find({
     _id: { $ne: id },
     status: { $ne: ROOM_STATUS.INVALID },
     $or: [{ owner: username }, { seats: username }]
   })
-  if (occupiedRoom) {
+  if (occupiedRooms.some((candidate) => !isRoomExpired(candidate))) {
     ctx.body = Result.fail(-1, '你已在其他房间中，请先退出原房间')
     return
   }
@@ -212,6 +301,11 @@ export async function quitRoom(ctx) {
     ctx.body = Result.fail(-1, '房间不存在')
     return
   }
+  const usability = await ensureRoomUsable(room)
+  if (!usability.ok) {
+    ctx.body = Result.fail(usability.code, usability.message)
+    return
+  }
 
   // Block seat removal during an active game so reconnect still works
   if (room.status === ROOM_STATUS.GOING && room.gameId) {
@@ -228,6 +322,10 @@ export async function quitRoom(ctx) {
 
   // If the owner is leaving (not kicking someone else), delete the room
   if (targetUsername === room.owner && room.owner === ctx.userInfo.username) {
+    // Release game runtime first: a finished game's countdown/selection caches
+    // must not outlive the room row.
+    if (room.gameId) clearGameRuntime(String(room.gameId))
+    clearRoomChatRateLimit(id)
     await Room.findByIdAndDelete(id)
     io?.to('room:' + id).emit('roomDeleted')
     io?.to('lobby').emit('refreshLobby')
@@ -260,13 +358,26 @@ export async function quitRoom(ctx) {
 
   if (updatedRoom) await roomService.touchRoomActivity(id)
 
-  const targetSocket = userSockets.get(targetUsername)
-  if (targetSocket && !roomService.canAccessRoom(updatedRoom, targetSocket.userInfo || { username: targetUsername })) {
-    detachSocketFromRoom(targetSocket, id)
+  // Multi-tab / multi-device: every socket of the removed player must be detached
+  // from the room and told why, not just the most recent one.
+  const targetSockets = getUserSocketList(targetUsername)
+  for (const socket of targetSockets) {
+    if (!roomService.canAccessRoom(updatedRoom, socket.userInfo || { username: targetUsername })) {
+      detachSocketFromRoom(socket, id)
+    }
   }
 
   if (targetUsername !== ctx.userInfo.username) {
-    if (targetSocket) targetSocket.emit('kicked')
+    for (const socket of targetSockets) socket.emit('kicked')
+    const targetUser = await User.findOne({ username: targetUsername }, { username: 1, name: 1 })
+    await roomEventService.tryRecordRoomNotice({
+      roomId: id,
+      gameId: room.gameId || null,
+      action: ROOM_EVENT_ACTION.KICK_PLAYER,
+      actor: roomEventService.resolveRoomActor(room, ctx.userInfo),
+      extra: { targetName: targetUser?.name || targetUsername, targetUsername },
+      requestId: ctx.request.body?.requestId || null
+    })
   }
   io?.to('room:' + id).emit('refreshRoom')
   io?.to('lobby').emit('refreshLobby')
@@ -275,17 +386,21 @@ export async function quitRoom(ctx) {
 
 export async function recentRoom(ctx) {
   const username = ctx.userInfo.username
-  const room = await Room.findOne({ seats: username, status: ROOM_STATUS.GOING }).sort({ createdAt: -1 })
-  if (!room) {
-    const readyRoom = await Room.findOne({ seats: username, status: ROOM_STATUS.READY }).sort({ createdAt: -1 })
-    if (!readyRoom) {
-      ctx.body = Result.success(null)
-      return
+  const rooms = await Room.find({
+    seats: username,
+    status: { $in: [ROOM_STATUS.GOING, ROOM_STATUS.READY] }
+  }).sort({ createdAt: -1 })
+
+  for (const room of rooms) {
+    if (isRoomExpired(room)) {
+      // Lazy close: a two-hour-old room must never be restored after login.
+      await ensureRoomUsable(room)
+      continue
     }
-    ctx.body = Result.success(readyRoom._id)
+    ctx.body = Result.success(room._id)
     return
   }
-  ctx.body = Result.success(room._id)
+  ctx.body = Result.success(null)
 }
 
 export async function deleteRoom(ctx) {
@@ -303,10 +418,42 @@ export async function deleteRoom(ctx) {
     ctx.body = Result.fail(-1, '只能删除自己创建的房间')
     return
   }
+  // Stop the associated game/resources before the hard delete so no orphan game
+  // can keep running after the room row is gone. The delete endpoint keeps its
+  // historical hard-delete semantics.
+  await closeRoom(
+    id,
+    ctx.userInfo.role === 'admin' && room.owner !== ctx.userInfo.username
+      ? ROOM_CLOSE_REASON.ADMIN_CLOSED
+      : ROOM_CLOSE_REASON.OWNER_CLOSED,
+    roomEventService.resolveRoomActor(room, ctx.userInfo)
+  )
   await Room.findByIdAndDelete(id)
   io?.to('room:' + id).emit('roomDeleted')
   io?.to('lobby').emit('refreshLobby')
   ctx.body = Result.success('ok')
+}
+
+export async function roomNotices(ctx) {
+  const { id } = ctx.query
+  if (isEmpty(id)) {
+    ctx.body = Result.fail(-1, 'roomId不能为空')
+    return
+  }
+  const room = await Room.findById(id)
+  if (!room) {
+    ctx.body = Result.fail(-1, '房间不存在')
+    return
+  }
+  if (!roomService.canAccessRoom(room, ctx.userInfo)) {
+    ctx.body = Result.fail(-1, '无权访问该房间')
+    return
+  }
+  const notices = await roomEventService.listRoomNotices(id, {
+    before: ctx.query.before || null,
+    limit: ctx.query.limit || ROOM_NOTICE_DEFAULT_LIMIT
+  })
+  ctx.body = Result.success(notices)
 }
 
 export const getRoomInfo = roomInfo

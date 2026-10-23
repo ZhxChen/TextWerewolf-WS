@@ -105,6 +105,107 @@ export const PLAYER_STATUS = {
   DEAD: 0
 }
 
+// ---------------------------------------------------------------------------
+// Room lifecycle
+// ---------------------------------------------------------------------------
+
+// A room lives exactly two hours from creation. Expiry is absolute and is never
+// extended by chat, seating, restarting or a server restart.
+export const ROOM_LIFETIME_MS = 2 * 60 * 60 * 1000
+// Closed rooms keep their history for 7 days before the hard delete sweep.
+export const INVALID_ROOM_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+export const ROOM_CLEANUP_INTERVAL_MS = 60 * 1000
+
+export const ROOM_CLOSE_REASON = {
+  EXPIRED: 'expired',
+  OWNER_CLOSED: 'owner_closed',
+  ADMIN_CLOSED: 'admin_closed'
+}
+
+export const ROOM_CLOSE_MESSAGE = {
+  [ROOM_CLOSE_REASON.EXPIRED]: '房间已满两小时，自动关闭',
+  [ROOM_CLOSE_REASON.OWNER_CLOSED]: '房主已解散房间',
+  [ROOM_CLOSE_REASON.ADMIN_CLOSED]: '房间已被管理员关闭'
+}
+
+// Machine-readable room error codes so the client can react without matching text.
+export const ROOM_ERROR_CODE = {
+  CLOSED: 4101,
+  EXPIRED: 4102
+}
+
+// ---------------------------------------------------------------------------
+// Room notices (owner/admin management actions)
+// ---------------------------------------------------------------------------
+
+export const ROOM_EVENT_ACTION = {
+  GAME_START: 'gameStart',
+  NEXT_STAGE: 'nextStage',
+  NEXT_SPEAKER: 'nextSpeaker',
+  NEXT_LAST_WORD_SPEAKER: 'nextLastWordSpeaker',
+  RESTART_GAME: 'restartGame',
+  GAME_DESTROY: 'gameDestroy',
+  GAME_AGAIN: 'gameAgain',
+  KICK_PLAYER: 'kickPlayer',
+  CLOSE_ROOM: 'closeRoom'
+}
+
+export const ROOM_EVENT_ACTOR_KIND = {
+  OWNER: 'owner',
+  ADMIN: 'admin',
+  // System-generated notices (room expiry) must never look like an owner click.
+  SYSTEM: 'system'
+}
+
+export const ROOM_NOTICE_DEFAULT_LIMIT = 20
+export const ROOM_NOTICE_MAX_LIMIT = 50
+
+// ---------------------------------------------------------------------------
+// Admin user management
+// ---------------------------------------------------------------------------
+
+export const ADMIN_USER_ACTION = {
+  DISABLE: 'disable',
+  DELETE: 'delete',
+  KICK: 'kick'
+}
+
+export const ADMIN_USER_ACTION_VALUES = Object.values(ADMIN_USER_ACTION)
+
+export const ADMIN_USER_RESULT = {
+  DISABLED: 'DISABLED',
+  DELETED: 'DELETED',
+  SESSIONS_REVOKED: 'SESSIONS_REVOKED',
+  ALREADY_DISABLED: 'ALREADY_DISABLED',
+  ALREADY_OFFLINE: 'ALREADY_OFFLINE',
+  SELF_PROTECTED: 'SELF_PROTECTED',
+  ADMIN_PROTECTED: 'ADMIN_PROTECTED',
+  NOT_FOUND: 'NOT_FOUND',
+  GAME_IN_PROGRESS: 'GAME_IN_PROGRESS',
+  INTERNAL_ERROR: 'INTERNAL_ERROR'
+}
+
+export const ADMIN_USER_RESULT_MESSAGE = {
+  [ADMIN_USER_RESULT.DISABLED]: '已禁用',
+  [ADMIN_USER_RESULT.DELETED]: '已删除',
+  [ADMIN_USER_RESULT.SESSIONS_REVOKED]: '已踢下线',
+  [ADMIN_USER_RESULT.ALREADY_DISABLED]: '账号已是禁用状态',
+  [ADMIN_USER_RESULT.ALREADY_OFFLINE]: '当前无有效登录会话',
+  [ADMIN_USER_RESULT.SELF_PROTECTED]: '不能操作当前登录账号',
+  [ADMIN_USER_RESULT.ADMIN_PROTECTED]: '管理员账号受保护',
+  [ADMIN_USER_RESULT.NOT_FOUND]: '用户不存在',
+  [ADMIN_USER_RESULT.GAME_IN_PROGRESS]: '正在参与进行中的对局',
+  [ADMIN_USER_RESULT.INTERNAL_ERROR]: '操作失败'
+}
+
+export const ADMIN_USERS_DEFAULT_PAGE_SIZE = 20
+export const ADMIN_USERS_PAGE_SIZES = [20, 50, 100]
+export const ADMIN_BULK_MAX_USER_IDS = 100
+export const ADMIN_OPERATION_STATUS = {
+  COMPLETED: 'completed',
+  PROCESSING: 'processing'
+}
+
 export const GAME_TAG_MODE = {
   DIE: 1,
   SPEAK_ORDER: 2,
@@ -382,6 +483,24 @@ export default {
   SKILL_ACTION_KEY,
   SKILL_STATUS,
   PLAYER_STATUS,
+  ROOM_LIFETIME_MS,
+  INVALID_ROOM_RETENTION_MS,
+  ROOM_CLEANUP_INTERVAL_MS,
+  ROOM_CLOSE_REASON,
+  ROOM_CLOSE_MESSAGE,
+  ROOM_ERROR_CODE,
+  ROOM_EVENT_ACTION,
+  ROOM_EVENT_ACTOR_KIND,
+  ROOM_NOTICE_DEFAULT_LIMIT,
+  ROOM_NOTICE_MAX_LIMIT,
+  ADMIN_USER_ACTION,
+  ADMIN_USER_ACTION_VALUES,
+  ADMIN_USER_RESULT,
+  ADMIN_USER_RESULT_MESSAGE,
+  ADMIN_USERS_DEFAULT_PAGE_SIZE,
+  ADMIN_USERS_PAGE_SIZES,
+  ADMIN_BULK_MAX_USER_IDS,
+  ADMIN_OPERATION_STATUS,
   GAME_TAG_MODE,
   TEXT_COLOR,
   MODE,

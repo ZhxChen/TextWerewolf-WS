@@ -2,7 +2,7 @@ import { useEffect, useCallback, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { Card, Button, Modal, Divider, Input, Switch } from 'animal-island-ui'
 import { useNavigate, useParams } from 'react-router-dom'
-import { getRoomInfo, joinRoom, quitRoom, deleteRoom } from '../api/room'
+import { getRoomInfo, joinRoom, quitRoom, deleteRoom, getRoomNotices } from '../api/room'
 import {
   startGame,
   getGameInfo,
@@ -27,6 +27,7 @@ import { useGameStore } from '../stores/useGameStore'
 import { useSettingsStore } from '../stores/useSettingsStore'
 import { useWebSocket } from '../hooks/useWebSocket'
 import { useToast } from '../components/Toast'
+import { getWinConditionLabel } from '../constants/gameOptions'
 
 const PLAYER_CARD_COLOR = {
   dead: 'brown',
@@ -77,7 +78,11 @@ const STAGE_NAMES = {
 
 const TEXT_LEVEL_COLORS = { 1: '', 2: 'color-red', 3: 'color-green', 4: 'color-blue', 5: 'color-pink', 6: 'color-orange' }
 const MODE_LABELS = { standard_9: '9人局', standard_6: '6人局' }
-const CHAT_TAB_LABELS = { public: '💬 公开', wolf: '🐺 狼人', ghost: '☠️ 亡灵', record: '📜 记录' }
+// Client-side idempotency key: a retried management action reuses the same value
+// only if the caller keeps it; each explicit click gets a fresh one.
+const newRequestId = (prefix) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+const CHAT_TAB_LABELS = { public: '💬 公开', wolf: '🐺 狼人', ghost: '☠️ 亡灵', record: '📜 记录', notice: '📢 公告' }
 const getModeLabel = (mode) => MODE_LABELS[mode] || mode
 const VOTE_STAGES = new Set([6, 6.5])
 const SELF_ADVANCE_STAGE_BY_ROLE = {}
@@ -86,6 +91,7 @@ export default function RoomPage() {
   const { roomId } = useParams()
   const navigate = useNavigate()
   const user = useAuthStore((s) => s.user)
+  const logout = useAuthStore((s) => s.logout)
   const isAdmin = user?.role === 'admin'
   const { showToast } = useToast()
   const { reduceRoleColor, setReduceRoleColor } = useSettingsStore()
@@ -93,7 +99,13 @@ export default function RoomPage() {
   const [chatMessages, setChatMessages] = useState([])
   const [chatInput, setChatInput] = useState('')
   const [activeSidebarTab, setActiveSidebarTab] = useState('public')
-  const [unreadByChannel, setUnreadByChannel] = useState({ public: false, wolf: false, ghost: false, record: false })
+  const [unreadByChannel, setUnreadByChannel] = useState({ public: false, wolf: false, ghost: false, record: false, notice: false })
+  const [roomNotices, setRoomNotices] = useState([])
+  // Set after this player's first public message of the current one-shot speech turn
+  // so the input locks immediately instead of waiting for the stageChange round-trip.
+  const [speechSubmittedTurnId, setSpeechSubmittedTurnId] = useState(null)
+  // Ticks once per second so the room expiry countdown re-renders.
+  const [nowTick, setNowTick] = useState(() => Date.now())
   const [wolfSelections, setWolfSelections] = useState({})
   const [predictorSelection, setPredictorSelection] = useState(null)
   const [witchSelections, setWitchSelections] = useState({ antidote: false, poisonTargetUsername: null })
@@ -206,6 +218,16 @@ export default function RoomPage() {
     }
   }, [roomId])
 
+  const fetchNotices = useCallback(async () => {
+    if (!roomId) return
+    try {
+      const data = await getRoomNotices({ id: roomId, limit: 50 })
+      setRoomNotices(data || [])
+    } catch {
+      // notices are supplementary; ignore failures
+    }
+  }, [roomId])
+
   const fetchGameDetail = useCallback(async (gameId, rId) => {
     try {
       const data = await getGameInfo({ id: gameId, roomId: rId || roomId })
@@ -262,13 +284,14 @@ export default function RoomPage() {
   useEffect(() => {
     const timer = setTimeout(() => {
       fetchRoomDetail()
+      fetchNotices()
     }, 0)
 
     return () => {
       clearTimeout(timer)
       resetStore()
     }
-  }, [fetchRoomDetail, resetStore])
+  }, [fetchRoomDetail, fetchNotices, resetStore])
 
   const handleGameOver = useCallback(async (gd) => {
     if (!gd._id) return
@@ -306,6 +329,7 @@ export default function RoomPage() {
       case 'stageChange': {
         closeActionModal()
         setTimerTime(null)
+        setSpeechSubmittedTurnId(null)
         const scGameId = gd._id || rd.gameId
         if (scGameId) fetchGameDetail(scGameId, roomId)
         else fetchRoomDetail()
@@ -317,6 +341,7 @@ export default function RoomPage() {
       case 'reStart':
         closeActionModal()
         resetGame()
+        setSpeechSubmittedTurnId(null)
         setWolfSelections({})
         setVoteSelections({})
         setWitchHistoryMarks({ poisoned: {}, saved: {} })
@@ -349,6 +374,8 @@ export default function RoomPage() {
         if (typeof data === 'string') {
           showToast(data, 'error')
         }
+        // The message was not accepted, so release the optimistic one-shot lock.
+        setSpeechSubmittedTurnId(null)
         break
       case 'wolfSelectionsUpdate':
         if (data && typeof data === 'object') {
@@ -374,12 +401,27 @@ export default function RoomPage() {
         }
         break
       case 'roomClosed':
-        showToast('房间因长时间不活动已关闭', 'error')
+        // Payload carries the server-side reason; fall back to a neutral message.
+        showToast((data && data.message) || '房间已关闭', 'error')
         navigate('/')
         break
       case 'roomDeleted':
         showToast('房间已被删除', 'error')
         navigate('/')
+        break
+      case 'roomNotice':
+        if (data && data.text) {
+          setRoomNotices((prev) => (prev.some((n) => n.eventId === data.eventId) ? prev : [...prev, data]))
+          showToast(data.text, 'info')
+          if (activeSidebarTabRef.current !== 'notice') {
+            setUnreadByChannel((prev) => ({ ...prev, notice: true }))
+          }
+        }
+        break
+      case 'accountSessionRevoked':
+        logout()
+        showToast((data && data.reason === 'kicked_by_admin') ? '你已被管理员强制下线，请重新登录' : '登录会话已失效，请重新登录', 'error')
+        navigate('/login', { replace: true })
         break
       case 'kicked':
         showToast('你已被房主踢出房间', 'error')
@@ -388,7 +430,7 @@ export default function RoomPage() {
       default:
         break
     }
-  }, [closeActionModal, fetchGameDetail, fetchRoomDetail, handleGameOver, navigate, resetGame, setOnlineStatus, setTimerTime, showToast, roomId])
+  }, [closeActionModal, fetchGameDetail, fetchRoomDetail, handleGameOver, logout, navigate, resetGame, setOnlineStatus, setTimerTime, showToast, roomId])
 
   const socketRef = useWebSocket(roomId, handleWsMessage)
 
@@ -485,16 +527,44 @@ export default function RoomPage() {
     activeSidebarTabRef.current = activeSidebarTab
   }, [activeSidebarTab])
 
+  // Absolute room expiry countdown (never extended by activity).
+  const roomExpiresAtMs = roomDetail.expiresAt ? new Date(roomDetail.expiresAt).getTime() : null
+  useEffect(() => {
+    if (!roomExpiresAtMs) return undefined
+    const interval = setInterval(() => setNowTick(Date.now()), 1000)
+    return () => clearInterval(interval)
+  }, [roomExpiresAtMs])
+  const expiryRemaining = roomExpiresAtMs
+    ? Math.max(0, Math.floor((roomExpiresAtMs - nowTick) / 1000))
+    : null
+
+  // One-shot speech only applies to public messages during the speech stage.
+  const isSingleSpeechPublicTurn = gameDetail.singleSpeech === true
+    && activeSidebarTab === 'public'
+    && Number(gameDetail.stage) === 5
+  const speechAlreadySentThisTurn = isSingleSpeechPublicTurn
+    && !!gameDetail.speechTurnId
+    && speechSubmittedTurnId === gameDetail.speechTurnId
+
   const handleSendChatMessage = (e) => {
     if (e) e.preventDefault()
     if (!chatInput.trim() || !socketRef.current) return
     if (!['public', 'wolf', 'ghost'].includes(activeSidebarTab)) return
+    if (speechAlreadySentThisTurn) {
+      showToast('本回合你已经发过言了，请等待下一位', 'error')
+      return
+    }
     socketRef.current.emit('sendChatMessage', {
       roomId,
       gameId: gameDetail._id,
       channel: activeSidebarTab,
-      content: chatInput.trim()
+      content: chatInput.trim(),
+      // Lets the server verify the message belongs to the current speech turn.
+      speechTurnId: isSingleSpeechPublicTurn ? (gameDetail.speechTurnId || null) : null
     })
+    if (isSingleSpeechPublicTurn && gameDetail.speechTurnId) {
+      setSpeechSubmittedTurnId(gameDetail.speechTurnId)
+    }
     setChatInput('')
   }
 
@@ -645,25 +715,44 @@ export default function RoomPage() {
 
   const handleNextStage = async (role) => {
     try {
-      await nextStage({ roomId, gameId: gameDetail._id, ...(role ? { role } : {}) })
+      await nextStage({
+        roomId,
+        gameId: gameDetail._id,
+        ...(role ? { role } : {}),
+        requestId: newRequestId('next-stage')
+      })
     } catch (e) {
       showToast(e.errorMessage || '操作失败', 'error')
+      // Refresh so the UI reflects the real stage after a stale-command conflict.
+      if (gameDetail._id) fetchGameDetail(gameDetail._id, roomId)
     }
   }
 
   const handleNextSpeaker = async () => {
     try {
-      await nextSpeaker({ roomId, gameId: gameDetail._id })
+      // speechTurnId lets the server reject a stale click from an old turn.
+      await nextSpeaker({
+        roomId,
+        gameId: gameDetail._id,
+        speechTurnId: gameDetail.speechTurnId || null,
+        requestId: newRequestId('next-speaker')
+      })
     } catch (e) {
       showToast(e.errorMessage || '操作失败', 'error')
+      fetchGameDetail(gameDetail._id, roomId)
     }
   }
 
   const handleNextLastWordSpeaker = async () => {
     try {
-      await nextLastWordSpeaker({ roomId, gameId: gameDetail._id })
+      await nextLastWordSpeaker({
+        roomId,
+        gameId: gameDetail._id,
+        requestId: newRequestId('next-last-word')
+      })
     } catch (e) {
       showToast(e.errorMessage || '操作失败', 'error')
+      fetchGameDetail(gameDetail._id, roomId)
     }
   }
 
@@ -673,7 +762,7 @@ export default function RoomPage() {
       onOk: async () => {
         setConfirmModal(null)
         try {
-          await gameDestroy({ roomId, gameId: gameDetail._id })
+          await gameDestroy({ roomId, gameId: gameDetail._id, requestId: newRequestId('destroy') })
         } catch (e) {
           showToast(e.errorMessage || '操作失败', 'error')
         }
@@ -687,7 +776,7 @@ export default function RoomPage() {
       onOk: async () => {
         setConfirmModal(null)
         try {
-          await restartGame({ roomId })
+          await restartGame({ roomId, gameId: gameDetail._id, requestId: newRequestId('restart') })
         } catch (e) {
           showToast(e.errorMessage || '重开失败', 'error')
         }
@@ -697,7 +786,7 @@ export default function RoomPage() {
 
   const handleGameAgain = async () => {
     try {
-      await gameAgain({ roomId })
+      await gameAgain({ roomId, requestId: newRequestId('again') })
       setWinnerModal(null)
     } catch (e) {
       showToast(e.errorMessage || '操作失败', 'error')
@@ -872,8 +961,21 @@ export default function RoomPage() {
     return null
   }
 
-  const chatMuteReason = getChatMuteReason()
+  const baseChatMuteReason = getChatMuteReason()
+  const chatMuteReason = baseChatMuteReason
+    || (speechAlreadySentThisTurn ? '本回合已发言完毕，正在轮换到下一位' : null)
   const isChatMuted = !!chatMuteReason
+
+  const formatDuration = (totalSeconds) => {
+    if (totalSeconds === null || totalSeconds === undefined) return ''
+    const seconds = Math.max(0, Math.floor(totalSeconds))
+    const hours = Math.floor(seconds / 3600)
+    const minutes = Math.floor((seconds % 3600) / 60)
+    const rest = seconds % 60
+    return hours > 0
+      ? `${hours}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`
+      : `${minutes}:${String(rest).padStart(2, '0')}`
+  }
 
   const formatTime = (isoString) => {
     if (!isoString) return ''
@@ -884,7 +986,7 @@ export default function RoomPage() {
     return `${hours}:${minutes}:${seconds}`
   }
 
-  const filteredMessages = activeSidebarTab !== 'record'
+  const filteredMessages = activeSidebarTab !== 'record' && activeSidebarTab !== 'notice'
     ? chatMessages.filter((msg) => msg.channel === activeSidebarTab)
     : []
   const isGameActive = roomDetail.status === 1 && !!gameDetail._id
@@ -894,7 +996,8 @@ export default function RoomPage() {
     { key: 'public', label: '公开' },
     showWolfTab && { key: 'wolf', label: '狼人' },
     showGhostTab && { key: 'ghost', label: '亡灵' },
-    isGameActive && { key: 'record', label: '记录' }
+    isGameActive && { key: 'record', label: '记录' },
+    { key: 'notice', label: '公告' }
   ].filter(Boolean)
 
   const clearUnread = (key) => {
@@ -917,7 +1020,15 @@ export default function RoomPage() {
 
   const visibleChatTabKeys = visibleChatTabs.map((tab) => tab.key)
   const hasUnreadChannel = Object.entries(unreadByChannel).some(([key, value]) => (key === activeSidebarTab ? false : (visibleChatTabKeys.includes(key) ? value : false)))
-  const activeChatChannelClass = activeSidebarTab === 'wolf' ? 'chat-tab-wolf' : activeSidebarTab === 'ghost' ? 'chat-tab-ghost' : activeSidebarTab === 'record' ? 'chat-tab-record' : 'chat-tab-public'
+  const activeChatChannelClass = activeSidebarTab === 'wolf'
+    ? 'chat-tab-wolf'
+    : activeSidebarTab === 'ghost'
+      ? 'chat-tab-ghost'
+      : activeSidebarTab === 'record'
+        ? 'chat-tab-record'
+        : activeSidebarTab === 'notice'
+          ? 'chat-tab-record'
+          : 'chat-tab-public'
   const chatCycleButtonClass = reduceRoleColor ? 'chat-tab chat-channel-cycle-btn chat-tab-neutral' : `chat-tab chat-channel-cycle-btn active ${activeChatChannelClass}`
 
   const handleChatTabKeyDown = (e) => {
@@ -1003,9 +1114,21 @@ export default function RoomPage() {
         <div>
           <strong className="room-header-name">{roomDetail.name || '狼人杀房间'}</strong>
           <span className="game-header-meta">
-            {roomDetail.hasPassword ? '🔒 已设密码' : '🔓 无密码'}
+            👑 房主：{roomDetail.ownerName || roomDetail.owner || '-'}
+            {' | '}{roomDetail.hasPassword ? '🔒 已设密码' : '🔓 无密码'}
             {' | '}{getModeLabel(roomDetail.mode)}
+            {' | '}{getWinConditionLabel(roomDetail.winCondition)}
+            {roomDetail.singleSpeech ? ' | 一次性发言' : ''}
           </span>
+          {expiryRemaining !== null && (
+            <span
+              className="game-header-meta"
+              title="房间自创建起固定保留 2 小时，到期自动关闭"
+              style={{ marginLeft: 8, color: expiryRemaining < 600 ? '#c0392b' : undefined }}
+            >
+              ⏳ 剩余 {formatDuration(expiryRemaining)}
+            </span>
+          )}
         </div>
         <div className="flex gap-8 items-center">
           {timerTime > 0 && (
@@ -1410,7 +1533,39 @@ export default function RoomPage() {
               )}
             </div>
 
-            {activeSidebarTab === 'record' ? (
+            {activeSidebarTab === 'notice' ? (
+              <div
+                id="chat-panel-notice"
+                className="sidebar-record-panel"
+                role="tabpanel"
+                aria-labelledby="chat-tab-current"
+              >
+                {roomNotices.length === 0 ? (
+                  <div style={{ textAlign: 'center', color: 'rgba(114, 93, 66, 0.5)', fontSize: '0.85rem', marginTop: 20 }}>
+                    暂无管理操作公告
+                  </div>
+                ) : (
+                  <div className="chat-message-log" role="log" aria-live="polite">
+                    {roomNotices.map((notice) => (
+                      <div key={notice.eventId} className="chat-message-item">
+                        <div style={{ fontSize: '0.65rem', color: 'rgba(114, 93, 66, 0.6)', marginBottom: 2 }}>
+                          {formatTime(notice.createdAt)}
+                          {notice.actor?.kind === 'admin'
+                            ? ' · 管理员'
+                            : notice.actor?.kind === 'system'
+                              ? ' · 系统'
+                              : ' · 房主'}
+                        </div>
+                        <div className="chat-bubble" style={{ backgroundColor: 'rgba(214, 178, 120, 0.18)', border: '1px solid rgba(181, 137, 90, 0.35)', color: '#5b4a33' }}>
+                          📢 {notice.text}
+                        </div>
+                      </div>
+                    ))}
+                    <div ref={chatEndRef} />
+                  </div>
+                )}
+              </div>
+            ) : activeSidebarTab === 'record' ? (
               <div
                 id="chat-panel-record"
                 className="sidebar-record-panel"
@@ -1520,6 +1675,13 @@ export default function RoomPage() {
                   </div>
                 )}
 
+                {isSingleSpeechPublicTurn && !speechAlreadySentThisTurn && (
+                  <div className="chat-mute-warning" style={{ background: 'rgba(214, 178, 120, 0.2)' }}>
+                    <span>🗣</span>
+                    <span>一次性发言：发送这条消息后将自动结束本次发言并轮到下一位。</span>
+                  </div>
+                )}
+
                 <form onSubmit={handleSendChatMessage} className="flex gap-8" style={{ marginTop: 'auto' }}>
                   <div style={{ flex: 1 }}>
                     <Input
@@ -1601,6 +1763,24 @@ export default function RoomPage() {
                 </Button>
               </div>
             )}
+
+            {/* Room-level announcements are visible in the waiting room too */}
+            <div style={{ marginTop: 16 }}>
+              <Divider />
+              <div className="waiting-room-title" style={{ fontSize: '0.95rem', marginBottom: 8 }}>📢 房间公告</div>
+              {roomNotices.length === 0 ? (
+                <div style={{ fontSize: '0.85rem', color: 'rgba(114, 93, 66, 0.6)' }}>暂无公告</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 180, overflow: 'auto' }}>
+                  {[...roomNotices].reverse().map((notice) => (
+                    <div key={notice.eventId} className="room-notice-item">
+                      <span style={{ opacity: 0.6, marginRight: 6 }}>{formatTime(notice.createdAt)}</span>
+                      {notice.text}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )
       )}

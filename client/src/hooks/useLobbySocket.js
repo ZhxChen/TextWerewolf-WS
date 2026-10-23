@@ -22,6 +22,7 @@ export function useLobbySocket(onMessage, enabled = true) {
 
     socketRef.current = socket
     socket.on('refreshLobby', () => onMessageRef.current('refreshLobby'))
+    socket.on('accountSessionRevoked', (payload) => onMessageRef.current('accountSessionRevoked', payload))
 
     return () => {
       socket.disconnect()

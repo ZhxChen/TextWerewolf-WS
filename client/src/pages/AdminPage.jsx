@@ -3,12 +3,13 @@ import { Tabs, Card, Button, Input, Modal, Select, Switch, Divider } from 'anima
 import { useNavigate } from 'react-router-dom'
 import {
   getUsers, updateUserRole, updateUserPassword, updateUserStatus, kickUser, deleteUser,
-  createUser, batchCreateUsers,
+  createUser, batchCreateUsers, bulkUserAction,
   getSystemConfig, updateSystemConfig, adminDeleteRoom, adminCloseRoom
 } from '../api/admin'
 import { getRoomList } from '../api/room'
 import { useAuthStore } from '../stores/useAuthStore'
 import { useToast } from '../components/Toast'
+import { isConfirmTextMatched } from '../utils/confirmText.js'
 
 const ROLE_OPTIONS = [
   { key: 'admin', label: '管理员' },
@@ -19,11 +20,47 @@ const ROOM_STATUS_TEXT = { 0: '等待中', 1: '游戏中', 2: '已关闭' }
 const ROOM_STATUS_COLOR = { 0: 'app-yellow', 1: 'app-orange', 2: 'brown' }
 
 // ─── 用户管理 Tab ────────────────────────────────────────────────
+const BULK_ACTION_OPTIONS = [
+  { key: 'disable', label: '批量禁用', confirmText: '禁用', danger: true },
+  { key: 'kick', label: '批量踢下线', confirmText: '踢下线', danger: false },
+  { key: 'delete', label: '批量删除', confirmText: '删除', danger: true }
+]
+const PAGE_SIZE_OPTIONS = [20, 50, 100]
+const STATUS_FILTER_OPTIONS = [
+  { key: '', label: '全部状态' },
+  { key: '1', label: '启用' },
+  { key: '0', label: '已禁用' }
+]
+const ROLE_FILTER_OPTIONS = [
+  { key: '', label: '全部角色' },
+  { key: 'admin', label: '管理员' },
+  { key: 'user', label: '玩家' }
+]
+
 function UsersTab() {
   const { showToast } = useToast()
   const currentUser = useAuthStore((s) => s.user)
+  // Login responses carry username, not _id — compare by username.
+  const currentUsername = currentUser?.username
   const [users, setUsers] = useState([])
   const [loading, setLoading] = useState(false)
+  // Server-side pagination state
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(PAGE_SIZE_OPTIONS[0])
+  const [total, setTotal] = useState(0)
+  const [totalPages, setTotalPages] = useState(1)
+  const [searchKeyword, setSearchKeyword] = useState('')
+  const [appliedKeyword, setAppliedKeyword] = useState('')
+  const [statusFilter, setStatusFilter] = useState('')
+  const [roleFilter, setRoleFilter] = useState('')
+  // Guard against out-of-order responses when paging/searching quickly
+  const requestSeqRef = useRef(0)
+  // Multi-select (current page only)
+  const [selectedIds, setSelectedIds] = useState(() => new Set())
+  const [bulkConfirm, setBulkConfirm] = useState(null)
+  const [bulkResult, setBulkResult] = useState(null)
+  const [bulkSubmitting, setBulkSubmitting] = useState(false)
+  const [bulkConfirmText, setBulkConfirmText] = useState('')
   const [confirmModal, setConfirmModal] = useState(null)
   const [confirmSubmitting, setConfirmSubmitting] = useState(false)
   const [roleModal, setRoleModal] = useState(null)
@@ -47,22 +84,148 @@ function UsersTab() {
   const [batchResult, setBatchResult] = useState(null)
   const [batchSubmitting, setBatchSubmitting] = useState(false)
 
-  const fetchUsers = useCallback(async () => {
+  const fetchUsers = useCallback(async (overridePage) => {
+    const seq = requestSeqRef.current + 1
+    requestSeqRef.current = seq
     setLoading(true)
     try {
-      const data = await getUsers()
-      setUsers(data || [])
+      const data = await getUsers({
+        page: overridePage || page,
+        pageSize,
+        keyword: appliedKeyword || undefined,
+        status: statusFilter || undefined,
+        role: roleFilter || undefined
+      })
+      // Ignore a stale response that lost the race with a newer request.
+      if (requestSeqRef.current !== seq) return
+      setUsers(data?.items || [])
+      setTotal(data?.total || 0)
+      setTotalPages(data?.totalPages || 1)
+      if (data?.page && data.page !== page) {
+        // Server clamped the page (e.g. last page emptied by a delete).
+        setSelectedIds(new Set())
+        setPage(data.page)
+      }
     } catch (e) {
+      if (requestSeqRef.current !== seq) return
       showToast(e.errorMessage || '获取用户列表失败', 'error')
     } finally {
-      setLoading(false)
+      if (requestSeqRef.current === seq) setLoading(false)
     }
-  }, [showToast])
+  }, [appliedKeyword, page, pageSize, roleFilter, showToast, statusFilter])
 
   useEffect(() => {
     const timer = setTimeout(() => fetchUsers(), 0)
     return () => clearTimeout(timer)
   }, [fetchUsers])
+
+  // Any page/filter/size change clears the selection so a bulk action can never
+  // hit rows that are no longer visible.
+  const clearSelection = () => setSelectedIds(new Set())
+
+  const goToPage = (nextPage) => {
+    clearSelection()
+    setPage(nextPage)
+  }
+
+  const changePageSize = (nextSize) => {
+    clearSelection()
+    setPageSize(Number(nextSize) || PAGE_SIZE_OPTIONS[0])
+    setPage(1)
+  }
+
+  const changeStatusFilter = (value) => {
+    clearSelection()
+    setStatusFilter(value)
+    setPage(1)
+  }
+
+  const changeRoleFilter = (value) => {
+    clearSelection()
+    setRoleFilter(value)
+    setPage(1)
+  }
+
+  const submitSearch = () => {
+    clearSelection()
+    setPage(1)
+    setAppliedKeyword(searchKeyword.trim())
+  }
+
+  const clearFilters = () => {
+    clearSelection()
+    setSearchKeyword('')
+    setAppliedKeyword('')
+    setStatusFilter('')
+    setRoleFilter('')
+    setPage(1)
+  }
+
+  const selectableUsers = users.filter((u) => u.username !== currentUsername && u.role !== 'admin')
+  const allPageSelected = selectableUsers.length > 0 && selectableUsers.every((u) => selectedIds.has(u._id))
+  const somePageSelected = selectableUsers.some((u) => selectedIds.has(u._id)) && !allPageSelected
+  const selectedUsers = users.filter((u) => selectedIds.has(u._id))
+
+  const toggleSelectAll = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (allPageSelected) selectableUsers.forEach((u) => next.delete(u._id))
+      else selectableUsers.forEach((u) => next.add(u._id))
+      return next
+    })
+  }
+
+  const toggleSelectOne = (id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const deleteConfirmPhrase = bulkConfirm?.action === 'delete'
+    ? `删除 ${bulkConfirm.users.length} 个用户`
+    : ''
+  const deleteConfirmMatched = !deleteConfirmPhrase
+    || isConfirmTextMatched(bulkConfirmText, deleteConfirmPhrase)
+
+  const openBulkConfirm = (action) => {
+    if (selectedUsers.length === 0) {
+      showToast('请先选择要操作的用户', 'error')
+      return
+    }
+    setBulkConfirmText('')
+    setBulkConfirm({ action, users: selectedUsers })
+  }
+
+  const runBulkAction = async () => {
+    if (!bulkConfirm) return
+    if (bulkConfirm.action === 'delete' && !deleteConfirmMatched) {
+      showToast(`请先输入「${deleteConfirmPhrase}」以确认`, 'error')
+      return
+    }
+    setBulkSubmitting(true)
+    try {
+      // requestId is stable per confirmation so a double-click cannot run twice.
+      const requestId = `bulk-${bulkConfirm.action}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const result = await bulkUserAction({
+        action: bulkConfirm.action,
+        userIds: bulkConfirm.users.map((u) => u._id),
+        requestId
+      })
+      setBulkResult(result)
+      setBulkConfirm(null)
+      setSelectedIds(new Set())
+      const summary = `成功 ${result.successCount}，跳过 ${result.skippedCount}，失败 ${result.failedCount}`
+      showToast(summary, result.failedCount > 0 ? 'error' : 'success')
+      fetchUsers()
+    } catch (e) {
+      showToast(e.errorMessage || '批量操作失败', 'error')
+    } finally {
+      setBulkSubmitting(false)
+    }
+  }
 
   const handleToggleStatus = async (user) => {
     const newStatus = user.status === 1 ? 0 : 1
@@ -103,9 +266,10 @@ function UsersTab() {
         setConfirmSubmitting(true)
         try {
           await deleteUser(user._id)
-          setUsers((prev) => prev.filter((u) => u._id !== user._id))
           setConfirmModal(null)
           showToast('账号已删除', 'success')
+          clearSelection()
+          fetchUsers()
         } catch (e) {
           showToast(e.errorMessage || '操作失败', 'error')
         } finally {
@@ -214,9 +378,11 @@ function UsersTab() {
 
   return (
     <div>
-      <div className="flex justify-between items-center mb-4">
-        <span style={{ color: '#725d42', fontWeight: 600 }}>共 {users.length} 个账号</span>
-        <div className="flex gap-8">
+      <div className="flex justify-between items-center mb-4" style={{ flexWrap: 'wrap', gap: 8 }}>
+        <span style={{ color: '#725d42', fontWeight: 600 }}>
+          共 {total} 个账号{totalPages > 1 ? ` · 第 ${page}/${totalPages} 页` : ''}
+        </span>
+        <div className="flex gap-8" style={{ flexWrap: 'wrap' }}>
           <Button
             size="small"
             type="primary"
@@ -230,53 +396,237 @@ function UsersTab() {
           >
             📥 批量导入
           </Button>
-          <Button size="small" onClick={fetchUsers} loading={loading}>刷新</Button>
+          <Button size="small" onClick={() => fetchUsers()} loading={loading}>刷新</Button>
         </div>
       </div>
+
+      {/* Search / filter toolbar */}
+      <div className="admin-users-toolbar">
+        <div className="admin-users-toolbar-field" style={{ flex: 2, minWidth: 180 }}>
+          <Input
+            placeholder="按用户名搜索"
+            value={searchKeyword}
+            allowClear
+            onChange={(e) => setSearchKeyword(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') submitSearch() }}
+          />
+        </div>
+        <div className="admin-users-toolbar-field" style={{ minWidth: 130 }}>
+          <Select value={statusFilter} onChange={changeStatusFilter} options={STATUS_FILTER_OPTIONS} />
+        </div>
+        <div className="admin-users-toolbar-field" style={{ minWidth: 130 }}>
+          <Select value={roleFilter} onChange={changeRoleFilter} options={ROLE_FILTER_OPTIONS} />
+        </div>
+        <Button size="small" type="primary" onClick={submitSearch} loading={loading}>搜索</Button>
+        <Button size="small" onClick={clearFilters}>重置</Button>
+        <div className="admin-users-toolbar-field" style={{ minWidth: 110 }}>
+          <Select
+            value={String(pageSize)}
+            onChange={changePageSize}
+            options={PAGE_SIZE_OPTIONS.map((size) => ({ key: String(size), label: `${size} 条/页` }))}
+          />
+        </div>
+      </div>
+
+      {/* Bulk action bar */}
+      <div className="admin-users-bulkbar">
+        <label className="admin-users-checkbox">
+          <input
+            type="checkbox"
+            checked={allPageSelected}
+            ref={(el) => { if (el) el.indeterminate = somePageSelected }}
+            onChange={toggleSelectAll}
+            disabled={selectableUsers.length === 0}
+            aria-label="全选当前页可操作账号"
+          />
+          <span>全选本页</span>
+        </label>
+        <span style={{ fontSize: '0.8rem', opacity: 0.75 }}>
+          已选 {selectedUsers.length} 个（管理员与自己不可选择）
+        </span>
+        <div className="flex gap-8" style={{ flexWrap: 'wrap', marginLeft: 'auto' }}>
+          {BULK_ACTION_OPTIONS.map((option) => (
+            <Button
+              key={option.key}
+              size="small"
+              danger={option.danger}
+              disabled={selectedUsers.length === 0}
+              onClick={() => openBulkConfirm(option.key)}
+            >
+              {option.label}
+            </Button>
+          ))}
+        </div>
+      </div>
+
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {users.map((u) => (
-          <Card key={u._id} color={u.status === 0 ? 'brown' : u.role === 'admin' ? 'purple' : 'default'}>
-            <div className="flex justify-between items-center" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <div style={{ flex: 1, minWidth: 160 }}>
-                <span style={{ fontWeight: 600 }}>{u.name}</span>
-                <span style={{ opacity: 0.6, marginLeft: 8, fontSize: '0.85rem' }}>@{u.username}</span>
-                <span className={u.role === 'admin' ? 'badge-admin' : 'badge-player'} style={{ marginLeft: 8 }}>
-                  {u.role === 'admin' ? '管理员' : '玩家'}
-                </span>
-                {u.status === 0 && (
-                  <span className="badge-disabled" style={{ marginLeft: 6 }}>已禁用</span>
+        {users.length === 0 && !loading && (
+          <div style={{ textAlign: 'center', color: '#9a835a', padding: 32 }}>没有符合条件的账号</div>
+        )}
+        {users.map((u) => {
+          const isSelf = u.username === currentUsername
+          const isProtected = isSelf || u.role === 'admin'
+          return (
+            <Card key={u._id} color={u.status === 0 ? 'brown' : u.role === 'admin' ? 'purple' : 'default'}>
+              <div className="flex justify-between items-center" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div className="flex items-center" style={{ gap: 8, flex: 1, minWidth: 160 }}>
+                  <input
+                    type="checkbox"
+                    className="admin-users-checkbox-input"
+                    checked={selectedIds.has(u._id)}
+                    disabled={isProtected}
+                    onChange={() => toggleSelectOne(u._id)}
+                    aria-label={`选择 ${u.name}`}
+                  />
+                  <div>
+                    <span style={{ fontWeight: 600 }}>{u.name}</span>
+                    <span style={{ opacity: 0.6, marginLeft: 8, fontSize: '0.85rem' }}>@{u.username}</span>
+                    <span className={u.role === 'admin' ? 'badge-admin' : 'badge-player'} style={{ marginLeft: 8 }}>
+                      {u.role === 'admin' ? '管理员' : '玩家'}
+                    </span>
+                    {u.status === 0 && (
+                      <span className="badge-disabled" style={{ marginLeft: 6 }}>已禁用</span>
+                    )}
+                    {isSelf && (
+                      <span className="badge-player" style={{ marginLeft: 6 }}>当前账号</span>
+                    )}
+                    <span
+                      className={`admin-users-online${u.online ? ' online' : ''}`}
+                      style={{ marginLeft: 6 }}
+                      title={u.online ? '当前在线' : '当前离线'}
+                    >
+                      {u.online ? '● 在线' : '○ 离线'}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex gap-8 items-center" style={{ flexWrap: 'wrap' }}>
+                  <Switch
+                    checked={u.status === 1}
+                    checkedChildren="启用"
+                    unCheckedChildren="禁用"
+                    disabled={isSelf || u.role === 'admin'}
+                    onChange={() => handleToggleStatus(u)}
+                  />
+                  <Button size="small" onClick={() => { setNewRole(u.role); setRoleModal({ user: u }) }}>
+                    改角色
+                  </Button>
+                  <Button size="small" onClick={() => { setNewPassword(''); setPwdModal({ user: u }) }}>
+                    改密码
+                  </Button>
+                  <Button size="small" danger disabled={isProtected} onClick={() => handleKick(u)}>
+                    踢下线
+                  </Button>
+                  <Button size="small" danger disabled={isProtected} onClick={() => handleDelete(u)}>
+                    删除
+                  </Button>
+                </div>
+              </div>
+            </Card>
+          )
+        })}
+      </div>
+
+      {/* Pagination */}
+      {totalPages > 1 && (
+        <div className="admin-users-pagination">
+          <Button size="small" disabled={page <= 1 || loading} onClick={() => goToPage(1)}>首页</Button>
+          <Button size="small" disabled={page <= 1 || loading} onClick={() => goToPage(page - 1)}>上一页</Button>
+          <span style={{ fontSize: '0.85rem', color: '#725d42' }}>{page} / {totalPages}</span>
+          <Button size="small" disabled={page >= totalPages || loading} onClick={() => goToPage(page + 1)}>下一页</Button>
+          <Button size="small" disabled={page >= totalPages || loading} onClick={() => goToPage(totalPages)}>末页</Button>
+        </div>
+      )}
+
+      {/* Bulk confirmation */}
+      <Modal
+        open={!!bulkConfirm}
+        title="确认批量操作"
+        onClose={() => !bulkSubmitting && setBulkConfirm(null)}
+        typewriter={false}
+        footer={(
+          <>
+            <Button onClick={() => setBulkConfirm(null)} disabled={bulkSubmitting}>取消</Button>
+            <Button
+              type="primary"
+              danger
+              loading={bulkSubmitting}
+              disabled={bulkSubmitting || (bulkConfirm?.action === 'delete' && !deleteConfirmMatched)}
+              onClick={runBulkAction}
+            >
+              {BULK_ACTION_OPTIONS.find((o) => o.key === bulkConfirm?.action)?.confirmText || '确认'}
+            </Button>
+          </>
+        )}
+      >
+        <div className="confirm-modal-message">
+          <div>
+            将对 <strong>{bulkConfirm?.users?.length || 0}</strong> 个账号执行「
+            {BULK_ACTION_OPTIONS.find((o) => o.key === bulkConfirm?.action)?.label || ''}」：
+          </div>
+          <div style={{ marginTop: 8, fontSize: '0.85rem', maxHeight: 180, overflow: 'auto' }}>
+            {(bulkConfirm?.users || []).map((u) => (
+              <div key={u._id}>· {u.name}（@{u.username}）</div>
+            ))}
+          </div>
+          {bulkConfirm?.action === 'delete' && (
+            <>
+              <div className="form-error" style={{ marginTop: 10 }}>
+                删除不可恢复，正在参与进行中对局的账号会被跳过。
+              </div>
+              <div style={{ marginTop: 12 }}>
+                <div className="form-label" style={{ marginBottom: 6 }}>
+                  为防止误删，请输入下面这句话（空格可有可无）：
+                </div>
+                <div className="bulk-confirm-phrase">
+                  <code>{deleteConfirmPhrase}</code>
+                  <Button size="small" onClick={() => setBulkConfirmText(deleteConfirmPhrase)}>填入</Button>
+                </div>
+                <Input
+                  allowClear
+                  status={bulkConfirmText && !deleteConfirmMatched ? 'error' : undefined}
+                  value={bulkConfirmText}
+                  onChange={(e) => setBulkConfirmText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && deleteConfirmMatched && !bulkSubmitting) runBulkAction()
+                  }}
+                  placeholder={deleteConfirmPhrase}
+                />
+                {bulkConfirmText && !deleteConfirmMatched && (
+                  <div className="form-error" style={{ marginTop: 6 }}>
+                    内容不一致，请按上面的句子完整输入（空格不影响）
+                  </div>
                 )}
               </div>
-              <div className="flex gap-8 items-center" style={{ flexWrap: 'wrap' }}>
-                <Switch
-                  checked={u.status === 1}
-                  checkedChildren="启用"
-                  unCheckedChildren="禁用"
-                  disabled={u._id === currentUser?._id}
-                  onChange={() => handleToggleStatus(u)}
-                />
-                <Button size="small" onClick={() => { setNewRole(u.role); setRoleModal({ user: u }) }}>
-                  改角色
-                </Button>
-                <Button size="small" onClick={() => { setNewPassword(''); setPwdModal({ user: u }) }}>
-                  改密码
-                </Button>
-                <Button size="small" danger onClick={() => handleKick(u)}>
-                  踢下线
-                </Button>
-                <Button
-                  size="small"
-                  danger
-                  disabled={u._id === currentUser?._id}
-                  onClick={() => handleDelete(u)}
-                >
-                  删除
-                </Button>
-              </div>
+            </>
+          )}
+        </div>
+      </Modal>
+
+      {/* Bulk results */}
+      <Modal
+        open={!!bulkResult}
+        title="批量操作结果"
+        onClose={() => setBulkResult(null)}
+        typewriter={false}
+        footer={<Button type="primary" onClick={() => setBulkResult(null)}>关闭</Button>}
+      >
+        <div style={{ maxHeight: 320, overflow: 'auto' }}>
+          <div style={{ marginBottom: 8, color: '#725d42', fontSize: '0.9rem' }}>
+            成功 {bulkResult?.successCount ?? 0} · 跳过 {bulkResult?.skippedCount ?? 0} · 失败 {bulkResult?.failedCount ?? 0}
+            {bulkResult?.duplicateCount > 0 ? ` · 重复 ID ${bulkResult.duplicateCount} 个已合并` : ''}
+          </div>
+          {(bulkResult?.results || []).map((r) => (
+            <div key={r.userId} style={{ fontSize: '0.85rem', padding: '4px 0', borderBottom: '1px dashed rgba(114,93,66,0.2)' }}>
+              <span style={{ color: r.outcome === 'success' ? '#2e7d32' : r.outcome === 'failed' ? '#c0392b' : '#9a835a' }}>
+                {r.outcome === 'success' ? '✔' : r.outcome === 'failed' ? '✖' : '•'}
+              </span>{' '}
+              {r.name || r.username || r.userId}
+              {r.username ? `（@${r.username}）` : ''} — {r.message}
+              {r.code ? <span style={{ opacity: 0.55 }}>（{r.code}）</span> : null}
             </div>
-          </Card>
-        ))}
-      </div>
+          ))}
+        </div>
+      </Modal>
 
       <Modal
         open={!!confirmModal}

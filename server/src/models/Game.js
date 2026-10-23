@@ -24,6 +24,13 @@ const gameSchema = new mongoose.Schema({
   witchActionTime: { type: Number, default: GAME_MODE.CONFIG_DEFAULT.witchActionTime },
   speakActionTime: { type: Number, default: 60 },
   voteActionTime: { type: Number, default: 30 },
+  // Snapshot of the room setting at game creation; changing the room later never
+  // affects an in-flight game.
+  singleSpeech: { type: Boolean, default: false },
+  // New id for every player speech turn (normal, PK and every new day).
+  speechTurnId: { type: String, default: null },
+  // Monotonic version bumped on every stage/speech change; used to reject stale commands.
+  stateVersion: { type: Number, default: 0 },
   pkCandidates: { type: [String], default: [] },
   currentSpeakerPosition: { type: Number, default: -1 },
   speakStartPosition: { type: Number, default: -1 },

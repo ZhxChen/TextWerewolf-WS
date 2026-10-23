@@ -9,7 +9,9 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, './src')
+      '@': path.resolve(__dirname, './src'),
+      // Shared enums (win conditions, stages) are the single source of truth.
+      '@shared': path.resolve(__dirname, '../shared')
     },
     dedupe: ['react', 'react-dom', 'react/jsx-runtime']
   },

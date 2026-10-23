@@ -4,6 +4,7 @@ import * as recordService from './recordService.js'
 import * as playerService from './playerService.js'
 import { findMaxValue, getPlayerFullName } from '../utils/helper.js'
 import { cache } from '../state.js'
+import { randomUUID } from 'node:crypto'
 
 export async function predictorStage(gameId) {
   const gameInstance = await Game.findById(gameId)
@@ -228,7 +229,10 @@ export async function preSpeakStage(gameId) {
   await Game.findByIdAndUpdate(gameId, {
     currentSpeakerPosition: startPlayer.position,
     speakStartPosition: startPlayer.position,
-    speakOrderDirection: randomOrder === 1 ? 1 : -1
+    speakOrderDirection: randomOrder === 1 ? 1 : -1,
+    // A brand new turn id for every speech round (normal, PK, new day).
+    speechTurnId: randomUUID(),
+    $inc: { stateVersion: 1 }
   })
   await recordService.speakRecord(gameInstance, startPlayer, randomOrder === 1 ? 1 : 0)
 }

@@ -6,6 +6,11 @@ const router = new Router()
 
 router.post('/api/admin/users', auth, requireAdmin, adminCtrl.createUser)
 router.post('/api/admin/users/batch', auth, requireAdmin, adminCtrl.batchCreateUsers)
+// Static bulk-action routes are registered before the dynamic `:id` routes so a
+// request for `bulk-actions` can never be captured as a user id.
+router.post('/api/admin/users/bulk-actions', auth, requireAdmin, adminCtrl.bulkUserAction)
+router.get('/api/admin/users/bulk-actions/:id', auth, requireAdmin, adminCtrl.getBulkOperation)
+router.get('/api/admin/user-operations/:id', auth, requireAdmin, adminCtrl.getBulkOperation)
 router.delete('/api/admin/users/:id', auth, requireAdmin, adminCtrl.deleteUser)
 router.get('/api/admin/users', auth, requireAdmin, adminCtrl.listUsers)
 router.put('/api/admin/users/:id/role', auth, requireAdmin, adminCtrl.updateUserRole)

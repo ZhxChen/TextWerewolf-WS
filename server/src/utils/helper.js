@@ -68,6 +68,18 @@ export async function createToken(data) {
   return jwt.sign(data, config.jwt.secret, { expiresIn: config.jwt.expiresIn })
 }
 
+// JWT versions are compared against User.authVersion so a revoked session stays
+// revoked across restarts. Tokens issued before this field existed carry no `v`
+// and are treated as version 0.
+export function getTokenVersion(payload) {
+  const version = Number(payload?.v)
+  return Number.isFinite(version) && version >= 0 ? version : 0
+}
+
+export function isTokenVersionValid(payload, user) {
+  return getTokenVersion(payload) === Number(user?.authVersion ?? 0)
+}
+
 export async function checkToken(token) {
   return jwt.verify(token, config.jwt.secret)
 }
@@ -95,6 +107,17 @@ export function removeToken(token) {
   const payload = entry ? null : jwt.decode(token)
   const expiresAt = entry?.expiresAt ?? (payload?.exp ? payload.exp * 1000 : Date.now() + 86_400_000)
   revokedTokens.set(token, expiresAt)
+}
+
+// 某用户是否存在有效 token（没有 Socket 也可能已有登录会话）
+export function hasValidUserTokens(username) {
+  if (!username) return false
+  const now = Date.now()
+  for (const [token, entry] of validTokens) {
+    if (entry.username !== username) continue
+    if (now <= entry.expiresAt && !revokedTokens.has(token)) return true
+  }
+  return false
 }
 
 // 移除某用户的所有 token（加入撤销列表）

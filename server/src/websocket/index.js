@@ -1,14 +1,15 @@
 import { Server } from 'socket.io'
-import { checkToken, isTokenValid } from '../utils/helper.js'
-import { userSockets, cache, playerStatus, disconnectTimers } from '../state.js'
-import { User, Room, Game, Player, ChatMessage, Action } from '../models/index.js'
+import { checkToken, isTokenValid, isTokenVersionValid } from '../utils/helper.js'
+import { userSockets, playerStatus, disconnectTimers, cache, addUserSocket, removeUserSocket } from '../state.js'
+import { User, Room, Game, Player, Action } from '../models/index.js'
 import { ROOM_STATUS, GAME_STATUS, GAME_STAGE, PLAYER_STATUS, GAME_ROLE, SKILL_ACTION_KEY, SKILL_STATUS, GAME_WITCH_SAVE_SELF } from '../config/constants.js'
 import config from '../config/index.js'
 import logger from '../utils/logger.js'
 
 import { autoAdvanceSpeaker } from '../services/gameService.js'
 import * as roomService from '../services/roomService.js'
-import { tryConsume } from '../utils/chatRateLimit.js'
+import { acceptChatMessage } from '../services/chatService.js'
+import { closeExpiredRoom, isRoomExpired } from '../services/roomLifecycleService.js'
 
 async function restoreRoomSelections(socket, room) {
   const { username } = socket.userInfo || {}
@@ -44,6 +45,15 @@ async function restoreRoomSelections(socket, room) {
 async function findAuthorizedRoom(roomId, userInfo) {
   if (!roomId) return null
   const room = await Room.findOne({ _id: roomId, status: { $ne: ROOM_STATUS.INVALID } })
+  if (!room) return null
+  if (isRoomExpired(room)) {
+    try {
+      await closeExpiredRoom(room._id)
+    } catch (e) {
+      logger.error({ err: e }, `expired room close failed: ${room._id}`)
+    }
+    return null
+  }
   if (!roomService.canAccessRoom(room, userInfo)) return null
   return room
 }
@@ -70,9 +80,10 @@ export function createSocketServer(httpServer) {
       const payload = await checkToken(token)
       if (!payload?.username) return next(new Error('token无效'))
       if (!isTokenValid(token)) return next(new Error('token已失效，请重新登录'))
-      const user = await User.findOne({ username: payload.username }).select('username name role status')
+      const user = await User.findOne({ username: payload.username }).select('username name role status authVersion')
       if (!user) return next(new Error('用户不存在'))
       if (user.status === 0) return next(new Error('账户已被禁用'))
+      if (!isTokenVersionValid(payload, user)) return next(new Error('token已失效，请重新登录'))
       socket.userInfo = { username: user.username, name: user.name, role: user.role, status: user.status }
       next()
     } catch (e) {
@@ -87,7 +98,7 @@ export function createSocketServer(httpServer) {
       : null
     const initialLobby = socket.handshake.query.lobby === 'true'
     if (username) {
-      userSockets.set(username, socket)
+      addUserSocket(username, socket)
 
       // Clear any pending disconnect timeout
       const pendingTimer = disconnectTimers.get(username)
@@ -151,163 +162,25 @@ export function createSocketServer(httpServer) {
     })
 
     socket.on('sendChatMessage', async (data) => {
-      const { roomId, gameId, channel, content } = data || {}
-      const { username } = socket.userInfo || {}
-      if (!roomId || !gameId || !channel || !content?.trim()) return
-      if (content.trim().length > 500) {
-        socket.emit('chatError', '消息长度不能超过 500 个字符')
-        return
-      }
+      const { roomId, gameId, channel, content, speechTurnId } = data || {}
+      const userInfo = socket.userInfo || {}
+      if (!roomId || !gameId || !channel || typeof content !== 'string' || !content.trim()) return
 
       try {
-        const game = await Game.findById(gameId)
-        if (!game || game.status === GAME_STATUS.FINISHED) return
-
-        const player = await Player.findOne({ roomId, gameId: String(gameId), username })
-        if (!player) return
-
-        // Spectator check
-        if (!player.position) {
-          socket.emit('chatError', '您未在座，无法发言')
-          return
-        }
-
-        // Dead players cannot speak in public, except during their last-words turn
-        if (player.status === PLAYER_STATUS.DEAD && channel === 'public') {
-          const isLastWordSpeaker = game.stage === GAME_STAGE.EXILE_FINISH_STAGE
-            && game.currentLastWordPosition === player.position
-            && (game.lastWordPlayers || []).includes(player.position)
-          if (!isLastWordSpeaker) {
-            socket.emit('chatError', '您已出局，无法在公开频道发言')
-            return
-          }
-        }
-
-        // Channel permissions
-        if (channel === 'wolf') {
-          if (player.role !== GAME_ROLE.WOLF || player.status !== PLAYER_STATUS.ALIVE) {
-            socket.emit('chatError', '您不是狼人或已出局，无权在狼人频道发言')
-            return
-          }
-        } else if (channel === 'ghost') {
-          if (player.status !== PLAYER_STATUS.DEAD) {
-            socket.emit('chatError', '只有已出局的玩家才能在亡灵频道发言')
-            return
-          }
-          const lastWordPlayers = game.lastWordPlayers || []
-          const currentSpeakerIdx = lastWordPlayers.indexOf(game.currentLastWordPosition)
-          const playerIdx = lastWordPlayers.indexOf(player.position)
-          const isSpeakingOrWaitingLastWords = game.stage === GAME_STAGE.EXILE_FINISH_STAGE
-            && playerIdx !== -1
-            && (currentSpeakerIdx === -1 || playerIdx >= currentSpeakerIdx)
-          if (isSpeakingOrWaitingLastWords) {
-            socket.emit('chatError', '您当前尚未完成遗言，无法在亡灵频道发言')
-            return
-          }
-        } else if (channel === 'public') {
-          // Night muting
-          if ([GAME_STAGE.PREDICTOR_STAGE, GAME_STAGE.WOLF_STAGE, GAME_STAGE.WITCH_STAGE].includes(game.stage)) {
-            socket.emit('chatError', '夜晚闭眼，无法在公开频道发言')
-            return
-          }
-
-          // Turn-based speech muting
-          if (game.stage === GAME_STAGE.SPEAK_STAGE) {
-            if (player.position !== game.currentSpeakerPosition) {
-              socket.emit('chatError', '当前不是您的发言顺序')
-              return
-            }
-          }
-
-          // Last-words muting: only current last-word speaker may speak
-          if (game.stage === GAME_STAGE.EXILE_FINISH_STAGE) {
-            const isCurrentLastWordSpeaker = player.position === game.currentLastWordPosition
-              && (game.lastWordPlayers || []).includes(player.position)
-            if (!isCurrentLastWordSpeaker) {
-              socket.emit('chatError', '当前为遗言阶段，请保持安静')
-              return
-            }
-          }
-        } else {
-          socket.emit('chatError', '未知频道')
-          return
-        }
-
-        // Chat anti-spam: checked after permissions so wrong-channel attempts do not consume the quota.
-        const rateLimitCacheKey = 'room-chat-rate-limit-' + roomId
-        let roomChatRateLimit = cache.get(rateLimitCacheKey)
-        if (roomChatRateLimit === undefined) {
-          const room = await Room.findById(roomId).select('chatRateLimit')
-          roomChatRateLimit = room?.chatRateLimit === false ? false : true
-          cache.set(rateLimitCacheKey, roomChatRateLimit, 60)
-        }
-        if (roomChatRateLimit) {
-          const { ok } = tryConsume(username, String(roomId))
-          if (ok === false) {
-            socket.emit('chatError', '发言过于频繁，请稍后再试')
-            return
-          }
-        }
-
-        // Save message to database
-        const newMessage = await ChatMessage.create({
+        const result = await acceptChatMessage({
           roomId,
-          gameId: String(gameId),
-          sender: username,
-          senderName: socket.userInfo?.name || username,
-          senderPosition: player.position,
-          senderRole: player.role,
+          gameId,
           channel,
-          content: content.trim()
+          content,
+          speechTurnId,
+          userInfo
         })
-
-        if (channel === 'public') {
-          io.to('room:' + roomId).emit('chatMessage', newMessage)
-        } else if (channel === 'wolf') {
-          // Secure Wolf Broadcast
-          const wolves = await Player.find({ gameId: String(gameId), role: GAME_ROLE.WOLF })
-          for (const wolf of wolves) {
-            const wolfSocket = userSockets.get(wolf.username)
-            if (wolfSocket) {
-              wolfSocket.emit('chatMessage', newMessage)
-            }
-          }
-          // Also broadcast to admin spectators
-          const roomSockets = await io.in('room:' + roomId).fetchSockets()
-          for (const rSocket of roomSockets) {
-            if (rSocket.userInfo?.role === 'admin') {
-              rSocket.emit('chatMessage', newMessage)
-            }
-          }
-        } else if (channel === 'ghost') {
-          // Ghost channel: broadcast only to dead players (excluding those still speaking/waiting last words)
-          const deadPlayers = await Player.find({ gameId: String(gameId), status: PLAYER_STATUS.DEAD })
-          const lastWordPlayers = game.lastWordPlayers || []
-          const currentSpeakerIdx = lastWordPlayers.indexOf(game.currentLastWordPosition)
-
-          for (const dp of deadPlayers) {
-            const dpIdx = lastWordPlayers.indexOf(dp.position)
-            const dpIsSpeakingOrWaitingLastWords = game.stage === GAME_STAGE.EXILE_FINISH_STAGE
-              && dpIdx !== -1
-              && (currentSpeakerIdx === -1 || dpIdx >= currentSpeakerIdx)
-
-            if (!dpIsSpeakingOrWaitingLastWords) {
-              const dpSocket = userSockets.get(dp.username)
-              if (dpSocket) {
-                dpSocket.emit('chatMessage', newMessage)
-              }
-            }
-          }
-          // Also broadcast to admin spectators
-          const roomSockets = await io.in('room:' + roomId).fetchSockets()
-          for (const rSocket of roomSockets) {
-            if (rSocket.userInfo?.role === 'admin') {
-              rSocket.emit('chatMessage', newMessage)
-            }
-          }
+        if (!result.ok) {
+          socket.emit('chatError', result.message)
         }
       } catch (e) {
         logger.error(`sendChatMessage error: ${e.message}`)
+        socket.emit('chatError', '发送消息失败，请稍后再试')
       }
     })
 
@@ -487,10 +360,15 @@ export function createSocketServer(httpServer) {
     })
 
     socket.on('disconnect', async () => {
-      if (username && userSockets.get(username) === socket) {
-        userSockets.delete(username)
-      }
+      const remaining = username ? removeUserSocket(username, socket) : 0
       const roomId = socket.currentRoomId
+
+      // Other tabs/devices are still connected: do not mark the player offline or
+      // start the absence timer until the last connection is gone.
+      if (remaining > 0) {
+        logger.info(`Socket disconnected: ${username} (${remaining} remaining)`)
+        return
+      }
 
       // Mark player offline and broadcast
       if (username) {
@@ -513,20 +391,28 @@ export function createSocketServer(httpServer) {
 
                 // Start disconnect timeout: auto-forfeit if player doesn't reconnect
                 const DISCONNECT_TIMEOUT = 120_000
+                const scheduledGameId = String(game._id)
+                const scheduledTurnId = game.speechTurnId || null
                 const timer = setTimeout(async () => {
                   disconnectTimers.delete(username)
                   if (playerStatus.get(username)?.online) return
                   try {
                     const activeRoom = await Room.findById(roomId)
-                    if (!activeRoom?.gameId) return
+                    if (!activeRoom?.gameId || String(activeRoom.gameId) !== scheduledGameId) return
                     const activeGame = await Game.findById(activeRoom.gameId)
                     if (!activeGame || activeGame.status !== GAME_STATUS.GOING) return
-                    // Auto-advance speak stage if disconnected player is the current speaker
+                    // Auto-advance speak stage if disconnected player is the current speaker.
+                    // The captured turn id makes a superseded callback a no-op.
                     if (activeGame.stage === GAME_STAGE.SPEAK_STAGE) {
+                      if (scheduledTurnId && activeGame.speechTurnId !== scheduledTurnId) return
                       const p = await Player.findOne({ gameId: String(activeGame._id), username })
                       if (p && Number(p.position) === Number(activeGame.currentSpeakerPosition)) {
                         logger.info(`[disconnect-timeout] auto-advancing speaker for ${username} in game ${activeGame._id}`)
-                        await autoAdvanceSpeaker(String(activeGame._id))
+                        await autoAdvanceSpeaker(String(activeGame._id), {
+                          expectedTurnId: scheduledTurnId,
+                          expectedSpeakerPosition: p.position,
+                          source: 'disconnect'
+                        })
                       }
                     }
                   } catch (e) {

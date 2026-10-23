@@ -2,13 +2,20 @@
   "name": "werewolf",
   "private": true,
   "type": "module",
-  "workspaces": ["server", "client"],
+  "workspaces": [
+    "server",
+    "client"
+  ],
   "scripts": {
     "dev:server": "npm run dev --workspace=server",
     "dev:client": "npm run dev --workspace=client",
     "build": "npm run build --workspace=client",
     "start": "npm run start --workspace=server",
     "docker:up": "docker compose up --build",
-    "docker:down": "docker compose down"
+    "docker:down": "docker compose down",
+    "test": "npm run test --workspace=server",
+    "migrate:2026-10-22": "node scripts/migrate-2026-10-22.js",
+    "migrate:2026-10-22:apply": "node scripts/migrate-2026-10-22.js --apply",
+    "smoke:e2e": "node scripts/smoke-e2e.mjs"
   }
 }

@@ -6,6 +6,7 @@ import { changePassword, updateProfile } from '../api/auth'
 import { useAuthStore } from '../stores/useAuthStore'
 import { useToast } from '../components/Toast'
 import { useLobbySocket } from '../hooks/useLobbySocket'
+import { WIN_CONDITION_OPTIONS, DEFAULT_WIN_CONDITION, getWinConditionLabel } from '../constants/gameOptions'
 
 const ROOM_STATUS_COLOR = {
   0: 'app-yellow',
@@ -19,7 +20,18 @@ const MODE_OPTIONS = [
   { value: 'standard_6', label: '标准6人局', desc: '2狼 · 预言家 · 女巫 · 2村民' }
 ]
 const getModeLabel = (mode) => MODE_OPTIONS.find((m) => m.value === mode)?.label || mode
-const DEFAULT_CREATE_FORM = { name: '', password: '', enablePassword: false, chatRateLimit: true, mode: 'standard_9', nightActionTime: 15, speakActionTime: 60, voteActionTime: 30 }
+const DEFAULT_CREATE_FORM = {
+  name: '',
+  password: '',
+  enablePassword: false,
+  chatRateLimit: true,
+  singleSpeech: true,
+  winCondition: DEFAULT_WIN_CONDITION,
+  mode: 'standard_9',
+  nightActionTime: 15,
+  speakActionTime: 60,
+  voteActionTime: 30
+}
 
 
 export default function LobbyPage() {
@@ -86,7 +98,12 @@ export default function LobbyPage() {
     }
   }, [navigate])
 
-  useLobbySocket(() => {
+  useLobbySocket((event) => {
+    if (event === 'accountSessionRevoked') {
+      logout()
+      navigate('/login', { replace: true })
+      return
+    }
     fetchRooms()
   }, lobbyReady)
 
@@ -289,10 +306,14 @@ export default function LobbyPage() {
                     <div style={{ fontSize: '0.75rem', opacity: 0.8 }}>{ROOM_STATUS_TEXT[room.status]}</div>
                   </div>
                   <div style={{ fontSize: '0.8rem', opacity: 0.8 }}>
+                    👑 房主：{room.ownerName || room.owner}
+                  </div>
+                  <div style={{ fontSize: '0.8rem', opacity: 0.8 }}>
                     {room.hasPassword ? '🔒 需要密码' : '🔓 无密码'} | 模式：{getModeLabel(room.mode)}
                   </div>
                   <div style={{ fontSize: '0.8rem', opacity: 0.8 }}>
-                    {occupiedCount}/{room.count} 人
+                    {occupiedCount}/{room.count} 人 | 胜负：{getWinConditionLabel(room.winCondition)}
+                    {room.singleSpeech ? ' | 一次性发言' : ''}
                   </div>
                   <Button
                     type={!blocked ? 'primary' : 'default'}
@@ -371,6 +392,43 @@ export default function LobbyPage() {
             </div>
             <div className="form-hint" style={{ fontSize: '0.8rem', marginTop: 4 }}>
               防止刷屏，与发言回合无关
+            </div>
+          </div>
+          <div>
+            <div className="flex items-center justify-between">
+              <div className="form-label">一次性发言</div>
+              <Switch
+                size="small"
+                checked={form.singleSpeech}
+                onChange={(checked) => setForm((f) => ({ ...f, singleSpeech: checked }))}
+              />
+            </div>
+            <div className="form-hint" style={{ fontSize: '0.8rem', marginTop: 4 }}>
+              开启后，当前发言者发出第一条公开消息即结束本次发言并轮到下一人（每次发言回合独立计算，不含遗言）
+            </div>
+          </div>
+          <div>
+            <div className="form-label">游戏规则</div>
+            <div className="flex gap-8">
+              {WIN_CONDITION_OPTIONS.map((opt) => (
+                <div
+                  key={opt.value}
+                  onClick={() => setForm((f) => ({ ...f, winCondition: opt.value }))}
+                  style={{
+                    flex: 1,
+                    padding: '10px 12px',
+                    borderRadius: 12,
+                    border: `2px solid ${form.winCondition === opt.value ? '#b5895a' : '#d9c9a8'}`,
+                    background: form.winCondition === opt.value ? '#f0e0c8' : '#f7ecd8',
+                    color: '#725d42',
+                    cursor: 'pointer',
+                    transition: 'all 0.15s'
+                  }}
+                >
+                  <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>{opt.label}</div>
+                  <div style={{ fontSize: '0.75rem', opacity: 0.75, marginTop: 2 }}>{opt.desc}</div>
+                </div>
+              ))}
             </div>
           </div>
           <div>

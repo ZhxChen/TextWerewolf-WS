@@ -1650,3 +1650,136 @@ body.theme-night .chat-channel-dot.active {
 .fab-badge.neutral {
   background: #9a835a;
 }
+
+/* ── Admin user management: toolbar, selection, pagination ───────────── */
+.admin-users-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.admin-users-toolbar-field {
+  flex: 0 0 auto;
+}
+
+/* 批量删除的确认短语：单独排版，避免用户看不清空格位置 */
+.bulk-confirm-phrase {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.bulk-confirm-phrase code {
+  padding: 3px 10px;
+  border-radius: 8px;
+  border: 1px dashed rgba(114, 93, 66, 0.4);
+  background: rgba(114, 93, 66, 0.08);
+  color: #725d42;
+  font-size: 0.92rem;
+  user-select: all;
+}
+
+body.theme-night .bulk-confirm-phrase code {
+  border-color: rgba(167, 139, 250, 0.45);
+  background: rgba(167, 139, 250, 0.12);
+  color: #d6d9ff;
+}
+
+.admin-users-bulkbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  border: 1px dashed rgba(181, 137, 90, 0.45);
+  background: rgba(240, 224, 200, 0.55);
+  color: #725d42;
+}
+
+.admin-users-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.admin-users-checkbox-input {
+  width: 16px;
+  height: 16px;
+  accent-color: #b5895a;
+  cursor: pointer;
+}
+
+.admin-users-checkbox-input:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.admin-users-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+body.theme-night .admin-users-bulkbar {
+  border-color: rgba(167, 139, 250, 0.4);
+  background: rgba(30, 32, 60, 0.55);
+  color: #c4c8f0;
+}
+
+body.theme-night .admin-users-checkbox-input {
+  accent-color: #a78bfa;
+}
+
+@media (max-width: 640px) {
+  .admin-users-toolbar-field {
+    flex: 1 1 140px;
+  }
+
+  .admin-users-bulkbar {
+    align-items: flex-start;
+  }
+
+  .admin-users-bulkbar > div {
+    margin-left: 0 !important;
+  }
+}
+
+.admin-users-online {
+  font-size: 0.72rem;
+  color: #9a835a;
+  opacity: 0.8;
+  white-space: nowrap;
+}
+
+.admin-users-online.online {
+  color: #2e7d32;
+  opacity: 1;
+}
+
+.room-notice-item {
+  font-size: 0.85rem;
+  color: #5b4a33;
+  background: rgba(214, 178, 120, 0.16);
+  border: 1px solid rgba(181, 137, 90, 0.3);
+  border-radius: 10px;
+  padding: 6px 10px;
+  word-break: break-word;
+}
+
+body.theme-night .room-notice-item {
+  color: #e9dcc4;
+  background: rgba(167, 139, 250, 0.14);
+  border-color: rgba(167, 139, 250, 0.3);
+}

@@ -8,6 +8,8 @@ export const updateUserRole = (id, data) => request.put(`/admin/users/${id}/role
 export const updateUserPassword = (id, data) => request.put(`/admin/users/${id}/password`, data)
 export const updateUserStatus = (id, data) => request.put(`/admin/users/${id}/status`, data)
 export const kickUser = (id) => request.post(`/admin/users/${id}/kick`)
+export const bulkUserAction = (data) => request.post('/admin/users/bulk-actions', data)
+export const getBulkOperation = (id) => request.get(`/admin/users/bulk-actions/${id}`)
 export const getSystemConfig = () => request.get('/admin/config')
 export const updateSystemConfig = (data) => request.put('/admin/config', data)
 export const adminDeleteRoom = (id) => request.delete(`/admin/rooms/${id}`)

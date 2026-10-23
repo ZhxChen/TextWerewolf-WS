@@ -2,6 +2,29 @@ import { useEffect, useRef } from 'react'
 import { io } from 'socket.io-client'
 import { useAuthStore } from '../stores/useAuthStore'
 
+// Events whose payload is forwarded to the page callback.
+const PAYLOAD_EVENTS = [
+  'refreshRoom',
+  'refreshGame',
+  'gameStart',
+  'stageChange',
+  'gameOver',
+  'reStart',
+  'roomClosed',
+  'roomDeleted',
+  'kicked',
+  'roomNotice',
+  'accountSessionRevoked',
+  'chatMessage',
+  'chatError',
+  'timer',
+  'wolfSelectionsUpdate',
+  'predictorSelectionUpdate',
+  'witchSelectionsUpdate',
+  'voteSelectionsUpdate',
+  'playerOnlineStatus'
+]
+
 export function useWebSocket(roomId, onMessage) {
   const socketRef = useRef(null)
   const token = useAuthStore((s) => s.token)
@@ -22,19 +45,10 @@ export function useWebSocket(roomId, onMessage) {
 
     socketRef.current = socket
 
-    const events = ['refreshRoom', 'refreshGame', 'gameStart', 'stageChange', 'gameOver', 'reStart', 'roomClosed', 'roomDeleted', 'kicked']
-    events.forEach((event) => {
-      socket.on(event, () => onMessageRef.current(event))
+    PAYLOAD_EVENTS.forEach((event) => {
+      socket.on(event, (payload) => onMessageRef.current(event, payload))
     })
 
-    socket.on('timer', (data) => onMessageRef.current('timer', data))
-    socket.on('chatMessage', (data) => onMessageRef.current('chatMessage', data))
-    socket.on('chatError', (data) => onMessageRef.current('chatError', data))
-    socket.on('wolfSelectionsUpdate', (data) => onMessageRef.current('wolfSelectionsUpdate', data))
-    socket.on('predictorSelectionUpdate', (data) => onMessageRef.current('predictorSelectionUpdate', data))
-    socket.on('witchSelectionsUpdate', (data) => onMessageRef.current('witchSelectionsUpdate', data))
-    socket.on('voteSelectionsUpdate', (data) => onMessageRef.current('voteSelectionsUpdate', data))
-    socket.on('playerOnlineStatus', (data) => onMessageRef.current('playerOnlineStatus', data))
     socket.on('connect', () => {
       console.log('WS connected')
       onMessageRef.current('connect')

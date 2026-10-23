@@ -26,6 +26,7 @@ router.post('/api/room/join/auth', auth, roomCtrl.joinRoom)
 router.post('/api/room/quit/auth', auth, roomCtrl.quitRoom)
 router.post('/api/room/verify-password/auth', auth, roomCtrl.verifyRoomPassword)
 router.get('/api/room/recent/auth', auth, roomCtrl.recentRoom)
+router.get('/api/room/notices/auth', auth, roomCtrl.roomNotices)
 router.delete('/api/room/delete/auth', auth, roomCtrl.deleteRoom)
 
 // Game - read-only
