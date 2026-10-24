@@ -25,11 +25,24 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - name: Install client dependencies
-        run: npm install --prefix client
+      # 这是 npm workspaces 仓库（root package.json 声明了 server/client），
+      # client 没有自己的 lockfile。在根目录执行 `npm install --prefix client`
+      # 会触发 npm 10 的 "Cannot read properties of null (reading 'edgesOut')"
+      # 崩溃，必须在根目录按 workspace 整体安装。
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+        env:
+          # package-lock.json 里的 resolved 指向 npmmirror，GitHub runner 上强制走官方源
+          npm_config_registry: https://registry.npmjs.org
+          npm_config_replace_registry_host: always
+          # Vite 构建用不到 Playwright 浏览器，跳过下载可省 1-2 分钟
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+
+      - name: Run server unit tests
+        run: npm test
 
       - name: Build client
-        run: npm run build --prefix client
+        run: npm run build
 
       - uses: docker/setup-buildx-action@v3
 
