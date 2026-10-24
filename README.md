@@ -10,9 +10,15 @@
 ghcr.io/zhxchen/textwerewolf-ws:latest
 ```
 
-推荐使用 Docker Compose 一键部署应用和 MongoDB。
+推荐使用 Docker Compose 一键部署应用和 MongoDB，仓库已提供现成的 `docker-compose.yml`。
 
-### 1. 创建 `docker-compose.yml`
+### 1. 下载 `docker-compose.yml`
+
+```bash
+curl -O https://raw.githubusercontent.com/ZhxChen/TextWerewolf-WS/main/docker-compose.yml
+```
+
+文件内容如下（供参考）：
 
 ```yaml
 services:
@@ -69,6 +75,12 @@ volumes:
 
 ```bash
 docker compose up -d
+```
+
+首次启动会自动从 GitHub Container Registry 拉取镜像。后续升级到新版本时执行：
+
+```bash
+docker compose pull && docker compose up -d
 ```
 
 启动后访问：

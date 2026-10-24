@@ -1,0 +1,38 @@
+services:
+  mongodb:
+    image: mongo:7
+    container_name: werewolf-mongo
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: werewolf_admin
+      MONGO_INITDB_ROOT_PASSWORD: 123456
+      MONGO_INITDB_DATABASE: werewolf
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: werewolf-app
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 6100
+      MONGODB_URI: mongodb://werewolf_admin:123456@mongodb:27017/werewolf?authSource=admin
+      JWT_SECRET: werewolf_secret
+      CRYPTO_SECRET: werewolf_secret
+      CORS_ORIGIN: "*"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    ports:
+      - "80:6100"
+
+volumes:
+  mongo_data:
