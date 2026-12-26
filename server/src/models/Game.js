@@ -31,6 +31,9 @@ const gameSchema = new mongoose.Schema({
   speechTurnId: { type: String, default: null },
   // Monotonic version bumped on every stage/speech change; used to reject stale commands.
   stateVersion: { type: Number, default: 0 },
+  // Private, transient input for this turn only. Cleared atomically on version change.
+  nightChoice: { type: mongoose.Schema.Types.Mixed, select: false },
+  turnDeadline: { type: Date, default: null },
   pkCandidates: { type: [String], default: [] },
   currentSpeakerPosition: { type: Number, default: -1 },
   speakStartPosition: { type: Number, default: -1 },

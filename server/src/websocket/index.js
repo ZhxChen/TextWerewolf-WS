@@ -1,11 +1,12 @@
 import { Server } from 'socket.io'
 import { checkToken, isTokenValid, isTokenVersionValid } from '../utils/helper.js'
-import { userSockets, playerStatus, disconnectTimers, cache, addUserSocket, removeUserSocket } from '../state.js'
+import { userSockets, playerStatus, disconnectTimers, addUserSocket, removeUserSocket } from '../state.js'
 import { User, Room, Game, Player, Action } from '../models/index.js'
 import { ROOM_STATUS, GAME_STATUS, GAME_STAGE, PLAYER_STATUS, GAME_ROLE, SKILL_ACTION_KEY, SKILL_STATUS, GAME_WITCH_SAVE_SELF } from '../config/constants.js'
 import config from '../config/index.js'
 import logger from '../utils/logger.js'
 
+import { withTurnMutation } from '../services/turnMutation.js'
 import { autoAdvanceSpeaker } from '../services/gameService.js'
 import * as roomService from '../services/roomService.js'
 import { acceptChatMessage } from '../services/chatService.js'
@@ -15,20 +16,20 @@ async function restoreRoomSelections(socket, room) {
   const { username } = socket.userInfo || {}
   if (!username || !room?.gameId) return
 
-  const game = await Game.findById(room.gameId)
+  const game = await Game.findById(room.gameId).select('+nightChoice')
   if (!game || game.status !== GAME_STATUS.GOING) return
 
   const player = await Player.findOne({ gameId: String(game._id), username })
   if (!player || player.status === PLAYER_STATUS.DEAD) return
 
   if (game.stage === GAME_STAGE.WOLF_STAGE && player.role === GAME_ROLE.WOLF) {
-    const selections = cache.get(`wolf-selections-${game._id}`)
+    const selections = game.nightChoice
     if (selections) socket.emit('wolfSelectionsUpdate', selections)
   } else if (game.stage === GAME_STAGE.PREDICTOR_STAGE && player.role === GAME_ROLE.PREDICTOR) {
-    const selection = cache.get(`predictor-selection-${game._id}`)
+    const selection = game.nightChoice
     if (selection !== undefined) socket.emit('predictorSelectionUpdate', selection || null)
   } else if (game.stage === GAME_STAGE.WITCH_STAGE && player.role === GAME_ROLE.WITCH) {
-    const selections = cache.get(`witch-selections-${game._id}`)
+    const selections = game.nightChoice
     if (selections) socket.emit('witchSelectionsUpdate', selections)
   }
 
@@ -184,180 +185,7 @@ export function createSocketServer(httpServer) {
       }
     })
 
-    socket.on('wolfSelectTarget', async (data) => {
-      const { roomId, gameId, targetUsername } = data || {}
-      const { username } = socket.userInfo || {}
-      if (!roomId || !gameId) return
-
-      try {
-        const game = await Game.findById(gameId)
-        if (!game || game.status !== GAME_STATUS.GOING || game.stage !== GAME_STAGE.WOLF_STAGE) return
-
-        const player = await Player.findOne({ gameId: String(gameId), username })
-        if (!player || player.role !== GAME_ROLE.WOLF || player.status === PLAYER_STATUS.DEAD) return
-
-        const target = targetUsername
-          ? await Player.findOne({ gameId: String(gameId), username: targetUsername, status: PLAYER_STATUS.ALIVE })
-          : null
-        if (targetUsername && (!target || targetUsername === username)) return
-
-        const cacheKey = `wolf-selections-${gameId}`
-        const selections = cache.get(cacheKey) || {}
-        if (targetUsername) {
-          selections[username] = targetUsername
-        } else {
-          delete selections[username]
-        }
-        cache.set(cacheKey, selections)
-
-        const wolves = await Player.find({ gameId: String(gameId), role: GAME_ROLE.WOLF, status: PLAYER_STATUS.ALIVE })
-        for (const wolf of wolves) {
-          const wolfSocket = userSockets.get(wolf.username)
-          if (wolfSocket) {
-            wolfSocket.emit('wolfSelectionsUpdate', selections)
-          }
-        }
-      } catch (e) {
-        logger.error(`wolfSelectTarget error: ${e.message}`)
-      }
-    })
-
-    socket.on('predictorSelectTarget', async (data) => {
-      const { roomId, gameId, targetUsername } = data || {}
-      const { username } = socket.userInfo || {}
-      if (!roomId || !gameId) return
-
-      try {
-        const game = await Game.findById(gameId)
-        if (!game || game.status !== GAME_STATUS.GOING || game.stage !== GAME_STAGE.PREDICTOR_STAGE) return
-
-        const player = await Player.findOne({ gameId: String(gameId), username })
-        if (!player || player.role !== GAME_ROLE.PREDICTOR || player.status === PLAYER_STATUS.DEAD) return
-
-        const target = targetUsername
-          ? await Player.findOne({ gameId: String(gameId), username: targetUsername, status: PLAYER_STATUS.ALIVE })
-          : null
-        if (targetUsername && (!target || targetUsername === username)) return
-
-        const cacheKey = `predictor-selection-${gameId}`
-        if (targetUsername) {
-          cache.set(cacheKey, targetUsername)
-        } else {
-          cache.del(cacheKey)
-        }
-
-        socket.emit('predictorSelectionUpdate', targetUsername || null)
-      } catch (e) {
-        logger.error(`predictorSelectTarget error: ${e.message}`)
-      }
-    })
-
-    socket.on('witchSelectTarget', async (data) => {
-      const { roomId, gameId, antidote, poisonTargetUsername } = data || {}
-      const { username } = socket.userInfo || {}
-      if (!roomId || !gameId) return
-
-      try {
-        const game = await Game.findById(gameId)
-        if (!game || game.status !== GAME_STATUS.GOING || game.stage !== GAME_STAGE.WITCH_STAGE) return
-
-        const player = await Player.findOne({ gameId: String(gameId), username })
-        if (!player || player.role !== GAME_ROLE.WITCH || player.status === PLAYER_STATUS.DEAD) return
-
-        let finalAntidote = !!antidote
-        let finalPoisonTargetUsername = poisonTargetUsername || null
-
-        if (finalAntidote) {
-          finalPoisonTargetUsername = null
-          const antidoteSkill = (player.skill || []).find((s) => s.key === SKILL_ACTION_KEY.ANTIDOTE)
-          if (!antidoteSkill || antidoteSkill.status !== SKILL_STATUS.AVAILABLE) {
-            finalAntidote = false
-          } else {
-            const killAction = await Action.findOne({ gameId: String(gameId), roomId, day: game.day, stage: GAME_STAGE.WOLF_STAGE, action: SKILL_ACTION_KEY.KILL })
-            if (!killAction) {
-              finalAntidote = false
-            } else if (killAction.to === username) {
-              if (game.witchSaveSelf === GAME_WITCH_SAVE_SELF.NO_SAVE_SELF) {
-                finalAntidote = false
-              } else if (game.witchSaveSelf === GAME_WITCH_SAVE_SELF.SAVE_ONLY_FIRST_NIGHT && game.day > 1) {
-                finalAntidote = false
-              }
-            }
-          }
-        } else if (finalPoisonTargetUsername) {
-          finalAntidote = false
-          const poisonSkill = (player.skill || []).find((s) => s.key === SKILL_ACTION_KEY.POISON)
-          const target = await Player.findOne({ gameId: String(gameId), username: finalPoisonTargetUsername, status: PLAYER_STATUS.ALIVE })
-          if (!poisonSkill || poisonSkill.status !== SKILL_STATUS.AVAILABLE || !target) {
-            finalPoisonTargetUsername = null
-          }
-        }
-
-        const cacheKey = `witch-selections-${gameId}`
-        const selections = {
-          antidote: finalAntidote,
-          poisonTargetUsername: finalPoisonTargetUsername
-        }
-        cache.set(cacheKey, selections)
-
-        socket.emit('witchSelectionsUpdate', selections)
-      } catch (e) {
-        logger.error(`witchSelectTarget error: ${e.message}`)
-      }
-    })
-
-    socket.on('voteSelectTarget', async (data) => {
-      const { roomId, gameId, targetUsername } = data || {}
-      const { username } = socket.userInfo || {}
-      if (!roomId || !gameId) return
-
-      try {
-        const game = await Game.findById(gameId)
-        if (!game || game.status !== GAME_STATUS.GOING) return
-        if (game.stage !== GAME_STAGE.VOTE_STAGE && game.stage !== GAME_STAGE.VOTE_PK_STAGE) return
-
-        const player = await Player.findOne({ gameId: String(gameId), username })
-        if (!player || player.status === PLAYER_STATUS.DEAD) return
-
-        // In PK stage, PK candidates cannot vote (they are the ones being voted on)
-        const isPkStage = game.stage === GAME_STAGE.VOTE_PK_STAGE
-        if (isPkStage && (game.pkCandidates || []).includes(username)) return
-
-        if (targetUsername) {
-          // In PK stage, only PK candidates can be targeted
-          if (isPkStage && !(game.pkCandidates || []).includes(targetUsername)) return
-          const target = await Player.findOne({ gameId: String(gameId), username: targetUsername, status: PLAYER_STATUS.ALIVE })
-          if (!target || targetUsername === username) return
-
-          // Atomic upsert — overwrites any existing vote from this player
-          await Action.findOneAndUpdate(
-            { gameId: String(gameId), day: game.day, stage: game.stage, from: username, action: SKILL_ACTION_KEY.VOTE },
-            { $set: { roomId, to: targetUsername } },
-            { upsert: true }
-          )
-        } else {
-          // null targetUsername = unvote
-          await Action.deleteOne({ gameId: String(gameId), day: game.day, stage: game.stage, from: username, action: SKILL_ACTION_KEY.VOTE })
-        }
-
-        // Build current selections from DB and broadcast to all alive players
-        const voteActions = await Action.find({ gameId: String(gameId), day: game.day, stage: game.stage, action: SKILL_ACTION_KEY.VOTE })
-        const selections = {}
-        for (const a of voteActions) {
-          selections[a.from] = a.to
-        }
-
-        const alivePlayers = await Player.find({ gameId: String(gameId), status: PLAYER_STATUS.ALIVE })
-        for (const p of alivePlayers) {
-          const pSocket = userSockets.get(p.username)
-          if (pSocket) {
-            pSocket.emit('voteSelectionsUpdate', selections)
-          }
-        }
-      } catch (e) {
-        logger.error(`voteSelectTarget error: ${e.message}`)
-      }
-    })
+    registerSelectionHandlers(socket)
 
     socket.on('disconnect', async () => {
       const remaining = username ? removeUserSocket(username, socket) : 0
@@ -436,4 +264,156 @@ export function createSocketServer(httpServer) {
   })
 
   return io
+}
+
+export function registerSelectionHandlers(socket) {
+  function onChoice(event, apply) {
+    socket.on(event, async (data) => {
+      if (!data || !socket.userInfo?.username) return
+      try {
+        const accepted = await withTurnMutation(data, (game) => apply(game, socket.userInfo.username, data))
+        if (!accepted) socket.emit('refreshGame')
+      } catch (e) {
+        logger.error({ err: e }, event + ' failed')
+        socket.emit('refreshGame')
+      }
+    })
+  }
+
+  onChoice('wolfSelectTarget', async (game, username, { gameId, targetUsername }) => {
+    if (targetUsername != null && typeof targetUsername !== 'string') return
+    if (game.stage !== GAME_STAGE.WOLF_STAGE) return
+
+    const player = await Player.findOne({ gameId: String(gameId), username })
+    if (!player || player.role !== GAME_ROLE.WOLF || player.status === PLAYER_STATUS.DEAD) return
+
+    const target = targetUsername
+      ? await Player.findOne({ gameId: String(gameId), username: targetUsername, status: PLAYER_STATUS.ALIVE })
+      : null
+    if (targetUsername && (!target || targetUsername === username)) return
+
+    const selections = { ...game.nightChoice }
+    if (targetUsername) {
+      selections[username] = targetUsername
+    } else {
+      delete selections[username]
+    }
+    await Game.findByIdAndUpdate(gameId, { nightChoice: selections })
+
+    const wolves = await Player.find({ gameId: String(gameId), role: GAME_ROLE.WOLF, status: PLAYER_STATUS.ALIVE })
+    for (const wolf of wolves) {
+      const wolfSocket = userSockets.get(wolf.username)
+      if (wolfSocket) {
+        wolfSocket.emit('wolfSelectionsUpdate', selections)
+      }
+    }
+  })
+
+  onChoice('predictorSelectTarget', async (game, username, { gameId, targetUsername }) => {
+    if (targetUsername != null && typeof targetUsername !== 'string') return
+    if (game.stage !== GAME_STAGE.PREDICTOR_STAGE) return
+
+    const player = await Player.findOne({ gameId: String(gameId), username })
+    if (!player || player.role !== GAME_ROLE.PREDICTOR || player.status === PLAYER_STATUS.DEAD) return
+    if (await Action.exists({ gameId, day: game.day, stage: game.stage, from: username })) return
+
+    const target = targetUsername
+      ? await Player.findOne({ gameId: String(gameId), username: targetUsername, status: PLAYER_STATUS.ALIVE })
+      : null
+    if (targetUsername && (!target || targetUsername === username)) return
+
+    await Game.findByIdAndUpdate(gameId, { nightChoice: targetUsername || null })
+
+    socket.emit('predictorSelectionUpdate', targetUsername || null)
+  })
+
+  onChoice('witchSelectTarget', async (game, username, { roomId, gameId, antidote, poisonTargetUsername }) => {
+    if (game.stage !== GAME_STAGE.WITCH_STAGE) return
+
+    const player = await Player.findOne({ gameId: String(gameId), username })
+    if (!player || player.role !== GAME_ROLE.WITCH || player.status === PLAYER_STATUS.DEAD) return
+    if (await Action.exists({ gameId, day: game.day, stage: game.stage, from: username })) return
+
+    if (poisonTargetUsername != null && typeof poisonTargetUsername !== 'string') return
+    let finalAntidote = !!antidote
+    let finalPoisonTargetUsername = poisonTargetUsername || null
+
+    if (finalAntidote) {
+      finalPoisonTargetUsername = null
+      const antidoteSkill = (player.skill || []).find((s) => s.key === SKILL_ACTION_KEY.ANTIDOTE)
+      if (!antidoteSkill || antidoteSkill.status !== SKILL_STATUS.AVAILABLE) {
+        finalAntidote = false
+      } else {
+        const killAction = await Action.findOne({ gameId: String(gameId), roomId, day: game.day, stage: GAME_STAGE.WOLF_STAGE, action: SKILL_ACTION_KEY.KILL })
+        if (!killAction) {
+          finalAntidote = false
+        } else if (killAction.to === username) {
+          if (game.witchSaveSelf === GAME_WITCH_SAVE_SELF.NO_SAVE_SELF) {
+            finalAntidote = false
+          } else if (game.witchSaveSelf === GAME_WITCH_SAVE_SELF.SAVE_ONLY_FIRST_NIGHT && game.day > 1) {
+            finalAntidote = false
+          }
+        }
+      }
+    } else if (finalPoisonTargetUsername) {
+      finalAntidote = false
+      const poisonSkill = (player.skill || []).find((s) => s.key === SKILL_ACTION_KEY.POISON)
+      const target = await Player.findOne({ gameId: String(gameId), username: finalPoisonTargetUsername, status: PLAYER_STATUS.ALIVE })
+      if (!poisonSkill || poisonSkill.status !== SKILL_STATUS.AVAILABLE || !target) {
+        finalPoisonTargetUsername = null
+      }
+    }
+
+    const selections = {
+      antidote: finalAntidote,
+      poisonTargetUsername: finalPoisonTargetUsername
+    }
+    await Game.findByIdAndUpdate(gameId, { nightChoice: selections })
+
+    socket.emit('witchSelectionsUpdate', selections)
+  })
+
+  onChoice('voteSelectTarget', async (game, username, { roomId, gameId, targetUsername }) => {
+    if (targetUsername != null && typeof targetUsername !== 'string') return
+    if (game.stage !== GAME_STAGE.VOTE_STAGE && game.stage !== GAME_STAGE.VOTE_PK_STAGE) return
+
+    const player = await Player.findOne({ gameId: String(gameId), username })
+    if (!player || player.status === PLAYER_STATUS.DEAD) return
+
+    // In PK stage, PK candidates cannot vote (they are the ones being voted on)
+    const isPkStage = game.stage === GAME_STAGE.VOTE_PK_STAGE
+    if (isPkStage && (game.pkCandidates || []).includes(username)) return
+
+    if (targetUsername) {
+      // In PK stage, only PK candidates can be targeted
+      if (isPkStage && !(game.pkCandidates || []).includes(targetUsername)) return
+      const target = await Player.findOne({ gameId: String(gameId), username: targetUsername, status: PLAYER_STATUS.ALIVE })
+      if (!target || targetUsername === username) return
+
+      // Atomic upsert — overwrites any existing vote from this player
+      await Action.findOneAndUpdate(
+        { gameId: String(gameId), day: game.day, stage: game.stage, from: username, action: SKILL_ACTION_KEY.VOTE },
+        { $set: { roomId, to: targetUsername } },
+        { upsert: true }
+      )
+    } else {
+      // null targetUsername = unvote
+      await Action.deleteOne({ gameId: String(gameId), day: game.day, stage: game.stage, from: username, action: SKILL_ACTION_KEY.VOTE })
+    }
+
+    // Build current selections from DB and broadcast to all alive players
+    const voteActions = await Action.find({ gameId: String(gameId), day: game.day, stage: game.stage, action: SKILL_ACTION_KEY.VOTE })
+    const selections = {}
+    for (const a of voteActions) {
+      selections[a.from] = a.to
+    }
+
+    const alivePlayers = await Player.find({ gameId: String(gameId), status: PLAYER_STATUS.ALIVE })
+    for (const p of alivePlayers) {
+      const pSocket = userSockets.get(p.username)
+      if (pSocket) {
+        pSocket.emit('voteSelectionsUpdate', selections)
+      }
+    }
+  })
 }

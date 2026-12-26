@@ -66,16 +66,15 @@ async function start() {
     process.exit(1)
   }
 
-  httpServer.listen(config.port, async () => {
+  // Finish restoring current turns before accepting manual or socket commands.
+  try {
+    await startRoomCleanup()
+    await recoverActiveGames()
+  } catch (error) {
+    logger.error({ err: error }, 'Startup recovery failed')
+  }
+  httpServer.listen(config.port, () => {
     logger.info(`Server started on port ${config.port}`)
-    try {
-      // Close expired rooms and repair orphan games before restoring timers.
-      await startRoomCleanup()
-      // Restore timers for any games that were in progress when the server last restarted
-      await recoverActiveGames()
-    } catch (error) {
-      logger.error({ err: error }, 'Startup recovery failed')
-    }
   })
 
   // Silently discard broken-pipe / reset errors from clients that close early

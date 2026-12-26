@@ -13,6 +13,7 @@ import { GAME_STATUS, GAME_STAGE, GAME_ROLE, PLAYER_STATUS, SKILL_ACTION_KEY, SK
 import { ensureRoomUsable, getRoomExpiresAt, isRoomExpired } from '../services/roomLifecycleService.js'
 import { withRoomMutation } from '../services/roomLock.js'
 import * as roomEventService from '../services/roomEventService.js'
+import { withTurnMutation } from '../services/turnMutation.js'
 import { stopGameTimer } from '../services/timerService.js'
 
 function buildGameConfig(room, extra = {}) {
@@ -90,6 +91,7 @@ export async function gameStart(ctx) {
     const game = await gameService.createNewGame(roomId, buildGameConfig(freshRoom))
     await Room.findByIdAndUpdate(roomId, { status: ROOM_STATUS.GOING, gameId: String(game._id) })
     await roomService.touchRoomActivity(roomId)
+    await gameService.startStageTimer(String(game._id), game)
     return { game, room: freshRoom }
   })
 
@@ -108,7 +110,6 @@ export async function gameStart(ctx) {
     actor: roomEventService.resolveRoomActor(freshRoom, ctx.userInfo),
     requestId: ctx.request.body?.requestId || null
   })
-  await gameService.startStageTimer(String(game._id), game)
   ctx.body = Result.success({ gameId: String(game._id) })
 }
 
@@ -118,7 +119,7 @@ export async function gameInfo(ctx) {
     ctx.body = Result.fail(-1, '参数不能为空')
     return
   }
-  const game = await Game.findById(gameId)
+  const game = await Game.findById(gameId).select('+nightChoice')
   if (!game) {
     ctx.body = Result.fail(-1, '游戏不存在')
     return
@@ -168,17 +169,17 @@ export async function gameInfo(ctx) {
   const wolfSelections = (
     game.stage === GAME_STAGE.WOLF_STAGE
     && (isAdminSpectator || (currentPlayer?.role === GAME_ROLE.WOLF && currentPlayer?.status === PLAYER_STATUS.ALIVE))
-  ) ? (cache.get(`wolf-selections-${gameId}`) || {}) : null
+  ) ? (game.nightChoice || {}) : null
 
   const predictorSelection = (
     game.stage === GAME_STAGE.PREDICTOR_STAGE
     && (isAdminSpectator || (currentPlayer?.role === GAME_ROLE.PREDICTOR && currentPlayer?.status === PLAYER_STATUS.ALIVE))
-  ) ? (cache.get(`predictor-selection-${gameId}`) || null) : null
+  ) ? (game.nightChoice || null) : null
 
   const witchSelections = (
     game.stage === GAME_STAGE.WITCH_STAGE
     && (isAdminSpectator || (currentPlayer?.role === GAME_ROLE.WITCH && currentPlayer?.status === PLAYER_STATUS.ALIVE))
-  ) ? (cache.get(`witch-selections-${gameId}`) || { antidote: false, poisonTargetUsername: null }) : null
+  ) ? (game.nightChoice || { antidote: false, poisonTargetUsername: null }) : null
 
   const remainingTime = cache.get('game-time-' + gameId) ?? null
 
@@ -256,6 +257,7 @@ export async function nextStage(ctx) {
     if (freshRoom.status === ROOM_STATUS.INVALID) return { error: '房间已关闭', code: ROOM_ERROR_CODE.CLOSED }
     if (isRoomExpired(freshRoom)) return { error: '房间已过期', code: ROOM_ERROR_CODE.EXPIRED }
     if (String(freshRoom.gameId || '') !== String(gameId)) return { error: '当前对局已结束，请刷新页面' }
+    if (game.stateVersion !== ctx.request.body.stateVersion) return { error: '回合已更新，请刷新页面后重试' }
     if (game.status !== GAME_STATUS.GOING) return { error: '游戏已结束' }
 
     // Disallow manual advancing of night stages (1: PREDICTOR_STAGE, 2: WOLF_STAGE, 3: WITCH_STAGE)
@@ -294,7 +296,6 @@ export async function nextStage(ctx) {
     }
 
     stopGameTimer(gameId)
-    await new Promise((r) => setTimeout(r, 200))
     await gameService.moveToNextStage(gameId)
     return { ok: true, isManager, room: freshRoom, gameId: String(gameId) }
   })
@@ -402,16 +403,17 @@ export async function commonGameRecord(ctx) {
   ctx.body = Result.success(tagMap)
 }
 
-export async function checkPlayer(ctx) {
+function turnAction(handler) {
+  return async (ctx) => {
+    const accepted = await withTurnMutation(ctx.request.body, (game) => handler(ctx, game))
+    if (!accepted) ctx.body = Result.fail(-1, '回合已更新，请刷新页面后重试')
+  }
+}
+
+export const checkPlayer = turnAction(async (ctx, game) => {
   const { roomId, gameId, username } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId) || isEmpty(username)) {
     ctx.body = Result.fail(-1, '参数不能为空')
-    return
-  }
-  const game = await Game.findById(gameId)
-  if (!game || game.status !== GAME_STATUS.GOING) {
-    // FINISHED and EXCEPTION (room expired) both mean no further actions.
-    ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
   if (game.stage !== GAME_STAGE.PREDICTOR_STAGE) {
@@ -469,18 +471,12 @@ export async function checkPlayer(ctx) {
   await recordService.actionRecord(game, currentPlayer, targetPlayer, SKILL_ACTION_KEY.CHECK)
   io?.to('room:' + game.roomId).emit('refreshGame')
   ctx.body = Result.success({ username: targetPlayer.username, name: targetPlayer.name, position: targetPlayer.position, camp: targetPlayer.camp, campName: targetPlayer.campName })
-}
+})
 
-export async function assaultPlayer(ctx) {
+export const assaultPlayer = turnAction(async (ctx, game) => {
   const { roomId, gameId, username } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId) || isEmpty(username)) {
     ctx.body = Result.fail(-1, '参数不能为空')
-    return
-  }
-  const game = await Game.findById(gameId)
-  if (!game || game.status !== GAME_STATUS.GOING) {
-    // FINISHED and EXCEPTION (room expired) both mean no further actions.
-    ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
   if (game.stage !== GAME_STAGE.WOLF_STAGE) {
@@ -516,19 +512,14 @@ export async function assaultPlayer(ctx) {
     return
   }
   if (!await saveActionOrFail(ctx, game, SKILL_ACTION_KEY.ASSAULT, currentPlayer.username, targetPlayer.username, '今天你已使用过袭击功能')) return
+  await Game.findByIdAndUpdate(gameId, { nightChoice: { ...game.nightChoice, [currentPlayer.username]: targetPlayer.username } })
   ctx.body = Result.success({ username: targetPlayer.username, name: targetPlayer.name, position: targetPlayer.position })
-}
+})
 
-export async function antidotePlayer(ctx) {
+export const antidotePlayer = turnAction(async (ctx, game) => {
   const { roomId, gameId } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId)) {
     ctx.body = Result.fail(-1, '参数不能为空')
-    return
-  }
-  const game = await Game.findById(gameId)
-  if (!game || game.status !== GAME_STATUS.GOING) {
-    // FINISHED and EXCEPTION (room expired) both mean no further actions.
-    ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
   if (game.stage !== GAME_STAGE.WITCH_STAGE) {
@@ -576,18 +567,12 @@ export async function antidotePlayer(ctx) {
   await recordService.actionRecord(game, currentPlayer, diePlayer, SKILL_ACTION_KEY.ANTIDOTE)
   await playerService.modifyPlayerSkill(currentPlayer, SKILL_ACTION_KEY.ANTIDOTE, SKILL_STATUS.UNAVAILABLE)
   ctx.body = Result.success('ok')
-}
+})
 
-export async function votePlayer(ctx) {
+export const votePlayer = turnAction(async (ctx, game) => {
   const { roomId, gameId, username } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId) || isEmpty(username)) {
     ctx.body = Result.fail(-1, '参数不能为空')
-    return
-  }
-  const game = await Game.findById(gameId)
-  if (!game || game.status !== GAME_STATUS.GOING) {
-    // FINISHED and EXCEPTION (room expired) both mean no further actions.
-    ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
   if (game.stage !== GAME_STAGE.VOTE_STAGE && game.stage !== GAME_STAGE.VOTE_PK_STAGE) {
@@ -633,18 +618,12 @@ export async function votePlayer(ctx) {
   }
   if (!await saveActionOrFail(ctx, game, SKILL_ACTION_KEY.VOTE, currentPlayer.username, targetPlayer.username, '今天你已使用过投票功能')) return
   ctx.body = Result.success({ username: targetPlayer.username, name: targetPlayer.name, position: targetPlayer.position })
-}
+})
 
-export async function poisonPlayer(ctx) {
+export const poisonPlayer = turnAction(async (ctx, game) => {
   const { roomId, gameId, username } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId) || isEmpty(username)) {
     ctx.body = Result.fail(-1, '参数不能为空')
-    return
-  }
-  const game = await Game.findById(gameId)
-  if (!game || game.status !== GAME_STATUS.GOING) {
-    // FINISHED and EXCEPTION (room expired) both mean no further actions.
-    ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
   if (game.stage !== GAME_STAGE.WITCH_STAGE) {
@@ -683,18 +662,12 @@ export async function poisonPlayer(ctx) {
   if (!await saveActionOrFail(ctx, game, SKILL_ACTION_KEY.POISON, currentPlayer.username, targetPlayer.username, '今天你已使用过女巫技能')) return
   await playerService.modifyPlayerSkill(currentPlayer, SKILL_ACTION_KEY.POISON, SKILL_STATUS.UNAVAILABLE)
   ctx.body = Result.success({ username: targetPlayer.username, name: targetPlayer.name, position: targetPlayer.position })
-}
+})
 
-export async function shootPlayer(ctx) {
+export const shootPlayer = turnAction(async (ctx, game) => {
   const { roomId, gameId, username } = ctx.request.body
   if (isEmpty(roomId) || isEmpty(gameId) || isEmpty(username)) {
     ctx.body = Result.fail(-1, '参数不能为空')
-    return
-  }
-  const game = await Game.findById(gameId)
-  if (!game || game.status !== GAME_STATUS.GOING) {
-    // FINISHED and EXCEPTION (room expired) both mean no further actions.
-    ctx.body = Result.fail(-1, game ? '游戏已结束' : '游戏不存在')
     return
   }
   if (game.stage !== GAME_STAGE.AFTER_NIGHT && game.stage !== GAME_STAGE.EXILE_FINISH_STAGE) {
@@ -757,7 +730,7 @@ export async function shootPlayer(ctx) {
 
   io?.to('room:' + game.roomId).emit('refreshGame')
   ctx.body = Result.success({ username: targetPlayer.username, name: targetPlayer.name, position: targetPlayer.position })
-}
+})
 
 export async function nextLastWordSpeaker(ctx) {
   const { roomId, gameId, requestId } = ctx.request.body
@@ -783,6 +756,7 @@ export async function nextLastWordSpeaker(ctx) {
     if (freshRoom.status === ROOM_STATUS.INVALID) return { error: '房间已关闭', code: ROOM_ERROR_CODE.CLOSED }
     if (isRoomExpired(freshRoom)) return { error: '房间已过期', code: ROOM_ERROR_CODE.EXPIRED }
     if (String(freshRoom.gameId || '') !== String(gameId)) return { error: '当前对局已结束，请刷新页面' }
+    if (game.stateVersion !== ctx.request.body.stateVersion) return { error: '回合已更新，请刷新页面后重试' }
     if (game.stage !== GAME_STAGE.EXILE_FINISH_STAGE) return { error: '当前不是遗言阶段' }
 
     const currentUser = ctx.userInfo
@@ -1011,7 +985,7 @@ export async function nextSpeaker(ctx) {
     if (String(freshRoom.gameId || '') !== String(gameId)) return { error: '当前对局已结束，请刷新页面' }
     if (game.status !== GAME_STATUS.GOING) return { error: '游戏已结束' }
     if (game.stage !== GAME_STAGE.SPEAK_STAGE) return { error: '当前不是发言阶段' }
-    if (speechTurnId && game.speechTurnId !== speechTurnId) {
+    if (!speechTurnId || game.speechTurnId !== speechTurnId) {
       // Stale turn is a normal retryable conflict, not a closed room.
       return { error: '发言回合已更新，请刷新页面后重试' }
     }
@@ -1030,7 +1004,7 @@ export async function nextSpeaker(ctx) {
 
     stopGameTimer(gameId)
     const advance = await gameService.advanceSpeakerUnlocked(gameId, {
-      expectedTurnId: speechTurnId || game.speechTurnId,
+      expectedTurnId: speechTurnId,
       expectedSpeakerPosition: game.currentSpeakerPosition,
       source: isManager ? 'manager' : 'self'
     })
@@ -1109,9 +1083,6 @@ export async function restartGame(ctx) {
         }
       }
       stopGameTimer(oldGameId)
-      cache.del(`wolf-selections-${oldGameId}`)
-      cache.del(`predictor-selection-${oldGameId}`)
-      cache.del(`witch-selections-${oldGameId}`)
       // Mark old game as exception
       await Game.findByIdAndUpdate(oldGameId, { status: GAME_STATUS.EXCEPTION })
     }
@@ -1119,6 +1090,7 @@ export async function restartGame(ctx) {
     const game = await gameService.createNewGame(roomId, buildGameConfig(freshRoom, configData))
     await Room.findByIdAndUpdate(roomId, { status: ROOM_STATUS.GOING, gameId: String(game._id) })
     await roomService.touchRoomActivity(roomId)
+    await gameService.startStageTimer(String(game._id), game)
     return { ok: true, game, oldGameId, room: freshRoom }
   })
 
@@ -1139,7 +1111,6 @@ export async function restartGame(ctx) {
     actor: roomEventService.resolveRoomActor(outcome.room, ctx.userInfo),
     requestId: requestId || null
   })
-  await gameService.startStageTimer(String(game._id), game)
 
   ctx.body = Result.success({ gameId: String(game._id) })
 }

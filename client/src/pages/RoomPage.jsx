@@ -231,6 +231,8 @@ export default function RoomPage() {
   const fetchGameDetail = useCallback(async (gameId, rId) => {
     try {
       const data = await getGameInfo({ id: gameId, roomId: rId || roomId })
+      const current = useGameStore.getState().gameDetail
+      if (current._id === data._id && current.stateVersion > data.stateVersion) return
       setGameDetail(data)
       setCurrentRole(data.roleInfo || {})
       setPlayerInfo(data.playerInfo || [])
@@ -671,7 +673,7 @@ export default function RoomPage() {
   })
 
   const doAction = useCallback(async (targetPlayer, action) => {
-    const params = { roomId: gameDetail.roomId, gameId: gameDetail._id }
+    const params = { roomId: gameDetail.roomId, gameId: gameDetail._id, stateVersion: gameDetail.stateVersion }
     if (targetPlayer) params.username = targetPlayer.username
     const apiFunc = SKILL_API_MAP[action]
     if (!apiFunc) return
@@ -692,7 +694,7 @@ export default function RoomPage() {
     } finally {
       setIsSkillLoading(false)
     }
-  }, [fetchGameDetail, gameDetail._id, gameDetail.roomId, roomDetail._id, setActionPlayers, setIsSkillLoading, showToast])
+  }, [fetchGameDetail, gameDetail._id, gameDetail.roomId, gameDetail.stateVersion, roomDetail._id, setActionPlayers, setIsSkillLoading, showToast])
 
   const triggerSkill = (key) => {
     setCurrentAction(key)
@@ -717,6 +719,7 @@ export default function RoomPage() {
     try {
       await nextStage({
         roomId,
+        stateVersion: gameDetail.stateVersion,
         gameId: gameDetail._id,
         ...(role ? { role } : {}),
         requestId: newRequestId('next-stage')
@@ -747,6 +750,7 @@ export default function RoomPage() {
     try {
       await nextLastWordSpeaker({
         roomId,
+        stateVersion: gameDetail.stateVersion,
         gameId: gameDetail._id,
         requestId: newRequestId('next-last-word')
       })
@@ -798,6 +802,7 @@ export default function RoomPage() {
     const alreadySelected = wolfSelections[user?.username] === targetUsername
     socketRef.current.emit('wolfSelectTarget', {
       roomId,
+      stateVersion: gameDetail.stateVersion,
       gameId: gameDetail._id,
       targetUsername: alreadySelected ? null : targetUsername
     })
@@ -808,6 +813,7 @@ export default function RoomPage() {
     const alreadySelected = voteSelections[user?.username] === targetUsername
     socketRef.current.emit('voteSelectTarget', {
       roomId,
+      stateVersion: gameDetail.stateVersion,
       gameId: gameDetail._id,
       targetUsername: alreadySelected ? null : targetUsername
     })
@@ -829,6 +835,7 @@ export default function RoomPage() {
     const alreadySelected = predictorSelection === targetUsername
     socketRef.current.emit('predictorSelectTarget', {
       roomId,
+      stateVersion: gameDetail.stateVersion,
       gameId: gameDetail._id,
       targetUsername: alreadySelected ? null : targetUsername
     })
@@ -855,6 +862,7 @@ export default function RoomPage() {
 
     socketRef.current.emit('witchSelectTarget', {
       roomId,
+      stateVersion: gameDetail.stateVersion,
       gameId: gameDetail._id,
       antidote: nextAntidote,
       poisonTargetUsername: nextPoisonTargetUsername

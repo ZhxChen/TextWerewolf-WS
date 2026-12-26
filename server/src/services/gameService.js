@@ -8,6 +8,7 @@ import { getRandomNumberArray, getVisionKey, getRoleName, getCampByRole } from '
 import { io, timers, cache, advancingGames, timerTurns } from '../state.js'
 import { randomUUID } from 'node:crypto'
 import logger from '../utils/logger.js'
+import { stopGameTimer } from './timerService.js'
 import { withRoomMutation } from './roomLock.js'
 import { closeExpiredRoom, isRoomExpired } from './roomLifecycleService.js'
 
@@ -269,9 +270,12 @@ export async function setGameWin(gameId, camp) {
   const campNames = { 0: '狼人阵营', 1: '好人阵营', 2: '第三方阵营' }
   await Game.findByIdAndUpdate(gameId, {
     status: GAME_STATUS.FINISHED,
+    turnDeadline: null,
+    nightChoice: null,
     winner: camp,
     winnerString: campNames[camp] || '未知'
   })
+  stopGameTimer(gameId)
   const updatedGame = await Game.findById(gameId)
   await recordService.gameWinRecord(updatedGame, camp)
   io?.to('room:' + game.roomId).emit('gameOver')
@@ -366,31 +370,17 @@ export async function moveToNextStage(gameId) {
       return
     }
     if (updatedGame.stage === GAME_STAGE.EXILE_FINISH_STAGE) {
-      const isOver = await settleGameOver(gameId)
-      if (isOver) {
-        io?.to('room:' + updatedGame.roomId).emit('refreshGame')
-        return
-      }
-      const latestGame = await Game.findById(gameId)
-      if (!latestGame.lastWordPlayers || latestGame.lastWordPlayers.length === 0) {
-        const hasPendingShoot = await checkPendingHunterShoot(gameId)
-        if (!hasPendingShoot) {
-          scheduleImmediateAdvance = true
-          return
-        }
-        // Has hunter shoot pending: keep timer running for shoot window
+      // Leaving this stage settles the winner, after last words and any hunter shot.
+      if (!updatedGame.lastWordPlayers?.length) {
+        scheduleImmediateAdvance = !(await checkPendingHunterShoot(gameId))
       } else {
-        await Game.findByIdAndUpdate(gameId, withVersion({ currentLastWordPosition: latestGame.lastWordPlayers[0] }))
+        await Game.findByIdAndUpdate(gameId, withVersion({ currentLastWordPosition: updatedGame.lastWordPlayers[0] }))
       }
     }
-    if (updatedGame.stage === GAME_STAGE.READY) {
-      io?.to('room:' + updatedGame.roomId).emit('stageChange')
+    if (!scheduleImmediateAdvance) {
+      io?.to('room:' + game.roomId).emit('stageChange')
       await startStageTimer(gameId, await Game.findById(gameId))
-      return
     }
-
-    io?.to('room:' + updatedGame.roomId).emit('stageChange')
-    await startStageTimer(gameId, await Game.findById(gameId))
   } finally {
     advancingGames.delete(gameIdStr)
   }
@@ -457,7 +447,7 @@ export async function updateStackToNext(gameId) {
   const game = await Game.findById(gameId)
   const stack = [...game.stageStack]
   const nextStage = stack.pop()
-  await Game.findByIdAndUpdate(gameId, { stage: nextStage ?? GAME_STAGE.READY, stageStack: stack })
+  await Game.findByIdAndUpdate(gameId, withVersion({ stage: nextStage ?? GAME_STAGE.READY, stageStack: stack }))
   io?.to('room:' + game.roomId).emit('stageChange')
 }
 
@@ -557,7 +547,7 @@ export async function recoverActiveGames() {
       // Don't overwrite a timer that somehow already exists
       if (timers.has(gameId)) continue
       logger.info(`[recovery] Restarting timer for game ${gameId} at stage ${current.stage}`)
-      await startStageTimer(gameId, current)
+      await startStageTimer(gameId, current, { recovering: true })
     }
   } catch (e) {
     logger.error(`[recovery] Failed to recover active games: ${e.message}`)
@@ -602,84 +592,82 @@ export async function getStageTimerDuration(gameId, game) {
   }
 }
 
-export async function startStageTimer(gameId, game) {
+// Always re-read the turn after joining the queue. A manual advance may have
+// completed while this timer was waiting, even within the same day and stage.
+export async function expireTurn(gameId, expected) {
+  const roomId = expected.roomId
+  const expired = await withRoomMutation(roomId, async () => {
+    const game = await Game.findById(gameId)
+    if (!game || game.status !== GAME_STATUS.GOING || game.roomId !== roomId ||
+        game.stateVersion !== expected.stateVersion || game.stage !== expected.stage ||
+        game.day !== expected.day || game.currentLastWordPosition !== expected.lastWordPosition ||
+        game.speechTurnId !== expected.turnId || game.currentSpeakerPosition !== expected.speakerPosition ||
+        game.turnDeadline?.getTime() !== expected.deadline || expected.deadline > Date.now()) return
+    const room = await Room.findById(roomId)
+    if (!room || room.status === ROOM_STATUS.INVALID || String(room.gameId) !== String(gameId)) return
+    if (isRoomExpired(room)) return true
+
+    if (game.stage === GAME_STAGE.SPEAK_STAGE) {
+      await advanceSpeakerUnlocked(gameId, {
+        expectedTurnId: expected.turnId,
+        expectedSpeakerPosition: expected.speakerPosition,
+        source: 'timer'
+      })
+    } else if (game.stage === GAME_STAGE.EXILE_FINISH_STAGE) {
+      await advanceLastWordSpeakerUnlocked(gameId)
+    } else {
+      await moveToNextStage(gameId)
+    }
+  })
+  // closeExpiredRoom takes the same lock.
+  if (expired) await closeExpiredRoom(roomId)
+}
+
+export async function startStageTimer(gameId, game, { recovering = false } = {}) {
   const key = String(gameId)
-  // Clean up any existing timer to prevent duplicate intervals
-  const existingTimer = timers.get(key)
-  if (existingTimer) {
-    clearInterval(existingTimer)
-    timers.delete(key)
-  }
-  timerTurns.delete(key)
-
+  if (!game || game.status !== GAME_STATUS.GOING) return
   const duration = await getStageTimerDuration(gameId, game)
-  if (!duration || duration <= 0) return
-
-  // Capture the exact turn/stage this timer belongs to. A callback that fires
-  // after a manual advance must never advance the new turn.
-  const timerMeta = {
-    turnId: game.speechTurnId || null,
-    stage: Number(game.stage),
-    day: Number(game.day),
-    speakerPosition: Number(game.currentSpeakerPosition ?? -1),
-    lastWordPosition: Number(game.currentLastWordPosition ?? -1)
+  if (!duration) {
+    // Recovery may encounter an empty last-word queue before the immediate advance.
+    if (game.stage === GAME_STAGE.EXILE_FINISH_STAGE) await moveToNextStage(gameId)
+    return
   }
-  timerTurns.set(key, timerMeta)
+  const deadline = game.turnDeadline?.getTime() ?? Date.now() + duration * 1000
+  if (!game.turnDeadline) {
+    await Game.findByIdAndUpdate(gameId, { turnDeadline: new Date(deadline) })
+  }
+  stopGameTimer(key)
+  const meta = {
+    roomId: game.roomId,
+    stateVersion: game.stateVersion,
+    turnId: game.speechTurnId,
+    stage: game.stage,
+    day: game.day,
+    speakerPosition: game.currentSpeakerPosition,
+    lastWordPosition: game.currentLastWordPosition,
+    deadline
+  }
+  timerTurns.set(key, meta)
 
-  const cacheKey = 'game-time-' + gameId
-  cache.set(cacheKey, duration)
-  // Emit initial value so clients see the countdown immediately
-  io?.to('room:' + game.roomId).emit('timer', { refreshGame: false, time: duration })
-
-  const timer = setInterval(async () => {
-    if (timers.get(key) !== timer) {
-      // A newer timer replaced this one — stop touching shared state.
-      clearInterval(timer)
+  // A delayed tick must not extend the turn.
+  function tick() {
+    if (timerTurns.get(key) !== meta) return
+    const time = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+    cache.set('game-time-' + key, time)
+    io?.to('room:' + game.roomId).emit('timer', { refreshGame: false, time })
+    if (time > 0) {
+      timers.set(key, setTimeout(tick, Math.min(1000, deadline - Date.now())))
       return
     }
-    const current = cache.get(cacheKey)
-    if (current === undefined || current <= 0) {
-      clearInterval(timer)
-      if (timers.get(key) === timer) timers.delete(key)
-      timerTurns.delete(key)
-      if (current !== 0 && current !== undefined) return
-      if (current === undefined) {
-        logger.warn(`[timer] cache miss for game ${key} at stage ${timerMeta.stage}, forcing auto-advance`)
-      }
-      try {
-        const g = await Game.findById(gameId)
-        if (!g || g.status !== GAME_STATUS.GOING) return
-        const room = await Room.findById(g.roomId)
-        if (!room || room.status === ROOM_STATUS.INVALID) return
-        if (isRoomExpired(room)) {
-          await closeExpiredRoom(room._id)
-          return
-        }
-        if (Number(g.stage) !== timerMeta.stage || Number(g.day) !== timerMeta.day) return
-        if (g.stage === GAME_STAGE.SPEAK_STAGE) {
-          if (timerMeta.turnId && g.speechTurnId !== timerMeta.turnId) return
-          await withRoomMutation(g.roomId, () => advanceSpeakerUnlocked(gameId, {
-            expectedTurnId: timerMeta.turnId,
-            expectedSpeakerPosition: timerMeta.speakerPosition,
-            source: 'timer'
-          }))
-        } else if (g.stage === GAME_STAGE.EXILE_FINISH_STAGE) {
-          if (Number(g.currentLastWordPosition) !== timerMeta.lastWordPosition) return
-          await withRoomMutation(g.roomId, () => advanceLastWordSpeakerUnlocked(gameId))
-        } else {
-          await withRoomMutation(g.roomId, () => moveToNextStage(gameId))
-        }
-      } catch (e) {
-        logger.error({ err: e }, `[timer] auto-advance failed for game ${key}`)
-      }
-      return
-    }
-    const next = current - 1
-    cache.set(cacheKey, next)
-    io?.to('room:' + game.roomId).emit('timer', { refreshGame: false, time: next })
-  }, 1000)
-
-  timers.set(key, timer)
+    timers.delete(key)
+    timerTurns.delete(key)
+    return expireTurn(key, meta).catch((err) => logger.error({ err }, '[timer] auto-advance failed for game ' + key))
+  }
+  // Startup recovery runs outside the queue. Await an overdue turn there
+  // before accepting commands. A new timer created under the lock must never
+  // wait for another job in the same queue.
+  if (recovering) return tick()
+  tick()
 }
 
 /**
@@ -799,6 +787,8 @@ export async function advanceLastWordSpeakerUnlocked(gameId) {
 function withVersion(update = {}) {
   return {
     ...update,
+    nightChoice: null,
+    turnDeadline: null,
     $inc: { ...(update.$inc || {}), stateVersion: 1 }
   }
 }

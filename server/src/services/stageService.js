@@ -3,19 +3,17 @@ import { GAME_STAGE, GAME_ROLE, SKILL_ACTION_KEY, PLAYER_STATUS, SKILL_STATUS, G
 import * as recordService from './recordService.js'
 import * as playerService from './playerService.js'
 import { findMaxValue, getPlayerFullName } from '../utils/helper.js'
-import { cache } from '../state.js'
 import { randomUUID } from 'node:crypto'
 
 export async function predictorStage(gameId) {
-  const gameInstance = await Game.findById(gameId)
-  if (!gameInstance) return
+  const gameInstance = await Game.findById(gameId).select('+nightChoice')
+  if (!gameInstance || gameInstance.stage !== GAME_STAGE.PREDICTOR_STAGE) return
+  if (await Action.exists({ gameId: String(gameId), day: gameInstance.day, stage: gameInstance.stage })) return
 
   const predictor = await Player.findOne({ gameId: String(gameId), roomId: gameInstance.roomId, role: GAME_ROLE.PREDICTOR, status: PLAYER_STATUS.ALIVE })
   if (!predictor) return
 
-  const cacheKey = `predictor-selection-${gameId}`
-  const targetUsername = cache.get(cacheKey)
-  cache.del(cacheKey)
+  const targetUsername = gameInstance.nightChoice
 
   let checkAction = null
   let targetPlayer = null
@@ -54,14 +52,14 @@ export async function predictorStage(gameId) {
 }
 
 export async function wolfStage(gameId) {
-  const gameInstance = await Game.findById(gameId)
-  if (!gameInstance) return
+  const gameInstance = await Game.findById(gameId).select('+nightChoice')
+  if (!gameInstance || gameInstance.stage !== GAME_STAGE.WOLF_STAGE) return
+  if (await Action.exists({ gameId: String(gameId), day: gameInstance.day, stage: gameInstance.stage, action: SKILL_ACTION_KEY.KILL })) return
 
   const aliveWolves = await Player.find({ gameId: String(gameId), roomId: gameInstance.roomId, role: GAME_ROLE.WOLF, status: PLAYER_STATUS.ALIVE })
   const aliveWolfUsernames = new Set(aliveWolves.map(w => w.username))
 
-  const cacheKey = `wolf-selections-${gameId}`
-  const selections = cache.get(cacheKey) || {}
+  const selections = gameInstance.nightChoice || {}
 
   // Filter selections to only alive wolves
   const targets = []
@@ -70,9 +68,6 @@ export async function wolfStage(gameId) {
       targets.push(target)
     }
   }
-
-  // Clear the cache for the next night/game
-  cache.del(cacheKey)
 
   let target
 
@@ -103,15 +98,25 @@ export async function wolfStage(gameId) {
 }
 
 export async function witchStage(gameId) {
-  const gameInstance = await Game.findById(gameId)
-  if (!gameInstance) return
-
+  const gameInstance = await Game.findById(gameId).select('+nightChoice')
+  if (!gameInstance || gameInstance.stage !== GAME_STAGE.WITCH_STAGE) return
   const witch = await Player.findOne({ gameId: String(gameId), roomId: gameInstance.roomId, role: GAME_ROLE.WITCH, status: PLAYER_STATUS.ALIVE })
   if (!witch) return
 
-  const cacheKey = `witch-selections-${gameId}`
-  const selections = cache.get(cacheKey) || { antidote: false, poisonTargetUsername: null }
-  cache.del(cacheKey)
+  // A REST action or interrupted settlement may already have written this
+  // turn's potion. Finish the skill debit without creating a second action.
+  const committed = await Action.findOne({
+    gameId: String(gameId), day: gameInstance.day, stage: gameInstance.stage, from: witch.username,
+    action: { $in: [SKILL_ACTION_KEY.ANTIDOTE, SKILL_ACTION_KEY.POISON] }
+  })
+  if (committed) {
+    if (witch.skill.some(s => s.key === committed.action && s.status === SKILL_STATUS.AVAILABLE)) {
+      await playerService.modifyPlayerSkill(witch, committed.action, SKILL_STATUS.UNAVAILABLE)
+    }
+    return
+  }
+
+  const selections = gameInstance.nightChoice || {}
 
   const killAction = await Action.findOne({ gameId: String(gameId), roomId: gameInstance.roomId, day: gameInstance.day, stage: GAME_STAGE.WOLF_STAGE, action: SKILL_ACTION_KEY.KILL })
 
@@ -177,7 +182,7 @@ export async function witchStage(gameId) {
 
 export async function settleStage(gameId) {
   const gameInstance = await Game.findById(gameId)
-  const deadPlayers = []
+  const deadPlayers = new Map()
 
   const killAction = await Action.findOne({ gameId: String(gameId), roomId: gameInstance.roomId, day: gameInstance.day, stage: GAME_STAGE.WOLF_STAGE, action: SKILL_ACTION_KEY.KILL })
   if (killAction) {
@@ -185,7 +190,7 @@ export async function settleStage(gameId) {
     if (!antidoteAction) {
       const killed = await Player.findOne({ gameId: String(gameId), roomId: gameInstance.roomId, username: killAction.to })
       if (killed && killed.status === PLAYER_STATUS.ALIVE) {
-        deadPlayers.push({ player: killed, reason: GAME_OUT_REASON.ASSAULT })
+        deadPlayers.set(killed.username, { player: killed, reason: GAME_OUT_REASON.ASSAULT })
       }
     }
   }
@@ -194,11 +199,12 @@ export async function settleStage(gameId) {
   if (poisonAction) {
     const poisoned = await Player.findOne({ gameId: String(gameId), roomId: gameInstance.roomId, username: poisonAction.to })
     if (poisoned && poisoned.status === PLAYER_STATUS.ALIVE) {
-      deadPlayers.push({ player: poisoned, reason: GAME_OUT_REASON.POISON })
+      // Poison takes precedence over a simultaneous wolf kill, including for hunters.
+      deadPlayers.set(poisoned.username, { player: poisoned, reason: GAME_OUT_REASON.POISON })
     }
   }
 
-  for (const { player, reason } of deadPlayers) {
+  for (const { player, reason } of deadPlayers.values()) {
     await Player.findByIdAndUpdate(player._id, { status: PLAYER_STATUS.DEAD, outReason: reason })
     await recordService.deadRecord(gameInstance, player)
     if (player.role === GAME_ROLE.HUNTER && reason !== GAME_OUT_REASON.POISON) {
@@ -206,12 +212,12 @@ export async function settleStage(gameId) {
     }
   }
 
-  if (deadPlayers.length === 0) {
+  if (deadPlayers.size === 0) {
     await recordService.peaceRecord(gameInstance)
   }
 
   // Return unique positions of dead players for last-words injection
-  return [...new Set(deadPlayers.map(({ player }) => player.position))]
+  return Array.from(deadPlayers.values(), ({ player }) => player.position)
 }
 
 export async function preSpeakStage(gameId) {
@@ -250,7 +256,8 @@ export async function voteStage(gameId) {
 
   const alivePlayers = await Player.find({ gameId: String(gameId), roomId: gameInstance.roomId, status: PLAYER_STATUS.ALIVE })
   const votedUsernames = voteActions.map((a) => a.from)
-  const abstained = alivePlayers.filter((p) => !votedUsernames.includes(p.username))
+  const candidates = new Set(voteStageVal === GAME_STAGE.VOTE_PK_STAGE ? gameInstance.pkCandidates : [])
+  const abstained = alivePlayers.filter((p) => !candidates.has(p.username) && !votedUsernames.includes(p.username))
 
   const voteMap = {}
   for (const va of voteActions) {

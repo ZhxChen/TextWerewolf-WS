@@ -213,7 +213,7 @@ export async function abstainedRecord(gameInstance, abstainedPlayer = null) {
       view: [],
       isCommon: 1,
       isTitle: 0,
-      content: { text: '所有人弃票，没有玩家出局', type: 'text', level: TEXT_COLOR.RED }
+      content: { text: '本轮无人投票，没有玩家出局', type: 'text', level: TEXT_COLOR.RED }
     })
     return
   }
